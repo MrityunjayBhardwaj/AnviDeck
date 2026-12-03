@@ -15,6 +15,7 @@ import { modesOffered } from "../../shared/agent-modes";
 import { writeGithubAccess } from "../agents/github-access";
 import { readNotify, writeNotify } from "../notify";
 import { isNotifyKind, NOTIFY_INFO, NOTIFY_KINDS, notifyKnownProblem, type NotifySettings } from "../../shared/notifications";
+import { newestPlanUsage } from "../../shared/agent-usage";
 import { GITHUB_ACCESS, githubAccessInfo, isGithubAccess, unavailable } from "../../shared/github-access";
 
 // The write guard (writes only from the desktop app's channel, #241) and the action log are installed
@@ -53,6 +54,8 @@ export function agentRoutes(
       notifications: { setting: readNotify(host.registry.dir), kinds: NOTIFY_KINDS.map((k) => ({ kind: k, ...NOTIFY_INFO[k] })), knownProblem: notifyKnownProblem(process.platform) },
       // The models Claude Code offers on this login, as last read (#305); null: never read yet.
       models: host.models(),
+      // The plan's usage windows (#307), the newest any agent's session read; null: none read yet.
+      planUsage: newestPlanUsage(snap.agents),
       running: host.running,
       registry: host.registry.dir,
       // This server, as its agents name it; an agent with runsElsewhere is another server's (#104).
@@ -61,6 +64,9 @@ export function agentRoutes(
       agents: snap.agents,
     });
   });
+
+  // The slash commands a running agent's session offers (#309), read from it live.
+  r.get("/:id/commands", (c) => c.json(host.commands(c.req.param("id"))));
 
   r.get("/:id", (c) => {
     const id = c.req.param("id");

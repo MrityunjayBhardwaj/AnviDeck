@@ -15,6 +15,7 @@
  *
  * Writes go through ui/write.ts only. All text from agents is set as text, never as HTML.
  */
+import { compactText, contextText, matchCommands, planText, turnText, type AgentCommand, type PlanUsage } from "../../shared/agent-usage";
 import { modeLine } from "../../shared/agent-modes";
 import { inDesktop, write, WriteError } from "../write";
 import { type NotifyKind, type NotifyRead } from "../../shared/notifications";
@@ -86,6 +87,8 @@ interface Overview {
   githubAccess?: { setting: GithubAccessRead; options: (GithubAccessInfo & { unavailable: string | null })[] };
   /** Desktop notifications (#314): the setting and what each kind means. Absent from older servers. */
   notifications?: { setting: NotifyRead; kinds: { kind: NotifyKind; label: string; means: string }[]; knownProblem?: { issue: number; text: string } | null };
+  /** The plan's usage windows (#307), the newest any agent's session read. Absent from older servers. */
+  planUsage?: { from: string; usage: PlanUsage } | null;
 }
 
 // ── state kept across renders (the screen is rebuilt on every navigation) ───────────────────
@@ -115,7 +118,11 @@ const S = {
   shownTurn: null as string | null,
   /** An open Undo preview by agent id: the checkpoint, what it would discard, and what came of pressing. */
   undo: new Map<string, { n: number; plan: Load<UndoPlan>; said?: { ok: boolean; text: string } }>(),
+  /** A running agent's slash commands (#309), read when "/" is typed in its message box. */
+  commands: new Map<string, Load<CommandsAnswer>>(),
 };
+
+type CommandsAnswer = { at: string; commands: AgentCommand[] } | { at?: string; commands: null; unread: string };
 
 const TAB_ROW_TERMINALS = 6;
 
@@ -300,7 +307,7 @@ function paint(): void {
     el("span", "aw-sub", "agents AnviDeck started, live · sessions started in a terminal, view only"),
     el("div", "aw-acts", gridBtn, newBtn));
 
-  const kids: HTMLElement[] = [head, hostLine(d.hostAgents), githubLine(), notifyLine(), tabsRow(agents, sel)];
+  const kids: HTMLElement[] = [head, hostLine(d.hostAgents), githubLine(), notifyLine(), planUsageLine(), tabsRow(agents, sel)];
   if (d.route.grid) kids.push(grid(agents));
   else if (sel?.kind === "host") kids.push(hostDetail(sel.agent));
   else if (sel?.kind === "terminal") kids.push(terminalDetail(sel.sid));
@@ -432,6 +439,80 @@ const N = { said: null as { ok: boolean; text: string } | null };
  * Desktop notifications (#314): a box per kind, saved when ticked. Only the desktop app notifies,
  * and never while its window is in front; in a browser the boxes are shown but cannot be changed.
  */
+/** The plan's usage windows (#307), as the newest agent session read them; every agent counts toward them. */
+function planUsageLine(): HTMLElement {
+  const o = S.overview;
+  const line = el("div", "aw-note");
+  line.id = "aw-plan-usage";
+  if (o.state !== "ok" || o.data.planUsage === undefined) return line;
+  const t = planText(o.data.planUsage);
+  line.className = `aw-note${t.tone === "bad" ? " aw-err" : t.tone === "warn" ? " aw-warn" : ""}`;
+  line.textContent = t.text;
+  return line;
+}
+
+/**
+ * The agent's context use, its last turn's tokens and its compactions (#307), each as Claude Code
+ * reported them, with Compact (#309): /compact sent as its next message, run once its turn is over.
+ */
+function usageBlock(a: HostAgent, out: HTMLElement): HTMLElement {
+  const box = el("div", "aw-usage");
+  box.dataset.usage = a.id;
+  const c = contextText(a.context);
+  const bar = el("div", `aw-ctxbar${c.tone === "warn" ? " warn" : ""}`);
+  const fill = el("span", "");
+  fill.style.width = `${c.pct ?? 0}%`;
+  bar.append(fill);
+  if (c.pct === undefined) bar.classList.add("none");
+  const ctx = el("span", c.tone === "bad" ? "aw-err" : c.tone === "warn" ? "aw-warn" : "aw-note", c.text);
+  ctx.dataset.context = "";
+  const row = el("div", "aw-usage-row", bar, ctx);
+  if (!a.runsElsewhere && ((a.running && !a.exiting) || a.sessionId)) {
+    const b = el("button", "aw-btn sm", "Compact");
+    b.dataset.act = "compact";
+    b.title = "Send /compact: Claude Code summarises the conversation so far to free context. A running agent does it once its turn is over.";
+    b.onclick = () => void compactAgent(a, out, b);
+    row.append(" ", b);
+  }
+  box.append(row, el("div", "aw-note", turnText(a.lastTurn)));
+  const comp = compactText(a.compactions, a.lastCompact);
+  if (comp) box.append(el("div", "aw-note", comp));
+  return box;
+}
+
+/** Compact (#309): /compact as a message; a finished agent offers to resume with it instead. */
+async function compactAgent(a: HostAgent, out: HTMLElement, b: HTMLButtonElement): Promise<void> {
+  b.disabled = true;
+  out.className = "aw-composer-out aw-note";
+  out.textContent = "Compact…";
+  try {
+    await write("POST", `/api/agents/${encodeURIComponent(a.id)}/message`, { text: "/compact" });
+    out.className = "aw-composer-out aw-ok";
+    out.textContent = "/compact sent. Claude Code runs it once the agent's turn is over; the card says when it has compacted.";
+  } catch (e) {
+    out.className = "aw-composer-out aw-err";
+    out.replaceChildren(`Compact not sent: ${(e as Error).message}`);
+    if (e instanceof WriteError && e.status === 409 && e.body.resumable === true) {
+      const r = el("button", "aw-btn sm", "Resume to compact");
+      r.dataset.act = "resume-compact";
+      r.onclick = async () => {
+        r.disabled = true;
+        try {
+          await write("POST", `/api/agents/${encodeURIComponent(a.id)}/resume`, { prompt: "/compact" });
+          out.className = "aw-composer-out aw-ok";
+          out.textContent = "Resumed with /compact.";
+        } catch (e2) {
+          out.className = "aw-composer-out aw-err";
+          out.textContent = (e2 as Error).message;
+        }
+      };
+      out.append(" ", r);
+    }
+  } finally {
+    b.disabled = false;
+  }
+}
+
 function notifyLine(): HTMLElement {
   const line = el("div", "aw-note");
   line.id = "aw-notify";
@@ -757,8 +838,18 @@ function composer(a: HostAgent): HTMLElement {
   const send = el("button", "aw-btn", "Send");
   send.dataset.act = "send";
   const out = el("div", "aw-composer-out");
-  box = el("div", "", el("div", "aw-composer", ta, send), out);
+  const cmds = el("div", "aw-cmds");
+  cmds.dataset.commands = a.id;
+  box = el("div", "", el("div", "aw-composer", ta, send), cmds, out);
   box.dataset.composer = a.id;
+  // Typing "/" lists the session's commands (#309); choosing one puts it in the box, sent unchanged.
+  let was = false;
+  ta.addEventListener("input", () => {
+    const slash = ta.value.startsWith("/") && !ta.value.includes("\n");
+    if (slash && !was) loadCommands(a.id, () => showCommands(a.id, ta, cmds));
+    was = slash;
+    showCommands(a.id, ta, cmds);
+  });
   send.onclick = async () => {
     out.className = "aw-composer-out aw-note";
     out.textContent = "sending…";
@@ -791,6 +882,66 @@ function composer(a: HostAgent): HTMLElement {
   return box;
 }
 
+function loadCommands(id: string, then: () => void): void {
+  S.commands.set(id, { state: "loading" });
+  getJson<CommandsAnswer>(`/api/agents/${encodeURIComponent(id)}/commands`).then(
+    (r) => S.commands.set(id, { state: "ok", data: r, readAt: new Date().toISOString() }),
+    (e: Error) => S.commands.set(id, { state: "error", error: e.message }),
+  ).finally(then);
+}
+
+const COMMANDS_SHOWN = 12;
+
+/** The commands matching what follows "/" in the box, each with its description; a click fills the box. */
+function showCommands(id: string, ta: HTMLTextAreaElement, box: HTMLElement): void {
+  if (!ta.value.startsWith("/") || ta.value.includes("\n")) {
+    box.replaceChildren();
+    return;
+  }
+  const l = S.commands.get(id);
+  if (!l || l.state === "loading") {
+    box.replaceChildren(el("div", "aw-note", "reading the agent's commands…"));
+    return;
+  }
+  if (l.state === "error") {
+    box.replaceChildren(el("div", "aw-err", `Its commands could not be listed: ${l.error}. What you type is still sent as written.`));
+    return;
+  }
+  const d = l.data;
+  if (d.commands === null) {
+    box.replaceChildren(el("div", "aw-err", `Its commands could not be listed: ${d.unread}. What you type is still sent as written.`));
+    return;
+  }
+  const typed = ta.value.split(/\s/)[0];
+  if (ta.value.length > typed.length) {
+    // The command is chosen and its arguments are being typed: show just that one.
+    const c = d.commands.find((x) => `/${x.name}` === typed);
+    box.replaceChildren(...(c ? [commandRow(c, null)] : []));
+    return;
+  }
+  const hits = matchCommands(d.commands, typed);
+  const rows = hits.slice(0, COMMANDS_SHOWN).map((c) =>
+    commandRow(c, () => {
+      ta.value = `/${c.name}${c.argumentHint ? " " : ""}`;
+      ta.focus();
+      showCommands(id, ta, box);
+    }),
+  );
+  const more = hits.length > COMMANDS_SHOWN ? `${hits.length - COMMANDS_SHOWN} more: keep typing. ` : "";
+  box.replaceChildren(...rows, el("div", "aw-note", hits.length ? "" : "No command of this session starts so. It is sent as written. ", `${more}${d.commands.length} commands, as the agent's session listed them at ${hhmm(d.at)}.`));
+}
+
+function commandRow(c: AgentCommand, pick: (() => void) | null): HTMLElement {
+  const row = el(pick ? "button" : "div", pick ? "aw-cmd pick" : "aw-cmd", el("code", "", `/${c.name}`), c.argumentHint ? el("span", "aw-note", ` ${c.argumentHint}`) : null,
+    el("span", "", ` ${c.description}`), c.note ? el("span", "aw-note", ` (${c.note})`) : null);
+  row.dataset.command = c.name;
+  if (pick) {
+    (row as HTMLButtonElement).type = "button";
+    row.onclick = pick;
+  }
+  return row;
+}
+
 function hostCard(a: HostAgent, compact: boolean): HTMLElement {
   const { tl, lines, session } = timelineFor(a);
   const card = el("div", "aw-card");
@@ -814,6 +965,7 @@ function hostCard(a: HostAgent, compact: boolean): HTMLElement {
     card.append(note);
   }
   if (a.reason && !a.running) card.append(el("div", `aw-note ${a.status === "failed" ? "aw-err" : ""}`, a.reason));
+  card.append(usageBlock(a, out));
   if (compact && tl?.plan) card.append(planBlock(tl, true));
   // Its parked permission requests, each with Allow and Deny: the same cards as Home's.
   const perms = agentRequests(a as unknown as AskingAgent);

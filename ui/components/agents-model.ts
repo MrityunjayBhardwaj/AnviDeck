@@ -16,6 +16,7 @@
  *                 file and time, else counted as not placed.
  * Nothing is dropped silently: whatever could not be placed is counted in `unplaced`.
  */
+import type { Compaction, ContextReading, PlanUsage, TurnTokens } from "../../shared/agent-usage";
 import { modeLine } from "../../shared/agent-modes";
 import type { CliRecord, HookLogRow, MeterRow } from "../../shared/agents-screen-types";
 import { messagesIn, type DeliveryState } from "../../shared/agent-messages";
@@ -649,6 +650,12 @@ export interface HostAgent {
   interrupted?: string;
   /** An interrupt is on its way to Claude Code (#304). */
   interrupting?: string;
+  /** What Claude Code said about its context, its last turn's tokens and its compactions, and the plan's usage (#307). */
+  context?: ContextReading;
+  lastTurn?: TurnTokens;
+  compactions?: number;
+  lastCompact?: Compaction;
+  planUsage?: PlanUsage;
   pendingPermissions: { requestId: string; toolName: string; input: Record<string, unknown>; askedAt: string; decisionReason?: string; blockedPath?: string; toolUseId?: string; subagent?: { id: string; type?: string; description?: string } }[];
 }
 

@@ -1,3 +1,4 @@
+import type { Compaction, ContextReading, PlanUsage, TurnTokens } from "../../shared/agent-usage";
 import type { AgentMode } from "../../shared/agent-modes";
 import type { GithubAccess } from "../../shared/github-access";
 import type { Effort } from "../../shared/agent-run-options";
@@ -157,6 +158,15 @@ export interface AgentRecord {
   strippedEnv?: string[];
   /** Claude Code's own usage estimate for the last run, not a bill. */
   costEstimateUsd?: number;
+  /** Its context use as Claude Code measured it when its last turn ended (#307). */
+  context?: ContextReading;
+  /** Its last turn's tokens, from the turn's result (#307). */
+  lastTurn?: TurnTokens;
+  /** How often Claude Code compacted its conversation, and the last time (#307, #309). */
+  compactions?: number;
+  lastCompact?: Compaction;
+  /** The plan's usage windows, as its session last read them (#307). */
+  planUsage?: PlanUsage;
   createdAt: string;
   updatedAt: string;
   runs: number;
