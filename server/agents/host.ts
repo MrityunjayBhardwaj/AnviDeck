@@ -1,4 +1,5 @@
 import { randomUUID, type UUID } from "node:crypto";
+import { agentCommands, compaction, contextReading, contextUnread, planUnread, planUsage, turnTokens, type AgentCommand, type ContextReading, type PlanUsage } from "../../shared/agent-usage";
 import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
@@ -165,13 +166,21 @@ interface Live {
   cutOff?: string;
   /** A resume waits for this run's process to exit, then launches the next run (#126). */
   handoff?: () => void;
-  /** The running query's controls, once Claude Code has started: mode (#306), interrupt (#304), model (#305). */
+  /**
+   * The running query's controls, once Claude Code has started: mode (#306), interrupt (#304),
+   * model (#305), and what it says about its context, the plan's usage and its commands (#307, #309).
+   */
   query?: {
     setPermissionMode(mode: AgentMode): Promise<void>;
     interrupt?: () => Promise<unknown>;
     setModel?: (model?: string) => Promise<void>;
     supportedModels?: () => Promise<unknown>;
+    getContextUsage?: (opts?: { detail?: "summary" | "full" }) => Promise<unknown>;
+    usage?: (opts?: { skipBehaviors?: boolean }) => Promise<unknown>;
+    supportedCommands?: () => Promise<unknown>;
   };
+  /** The session's slash commands (#309): from supportedCommands() at each init, replaced by each commands_changed. */
+  commands?: { at: string; list: AgentCommand[] } | { at: string; unread: string };
   /** An interrupt was sent (#304) and the turn it cuts short has not ended yet. */
   interrupting?: string;
   /**
@@ -257,6 +266,9 @@ export interface HostDeps {
  * started, which nobody will read once the turn is over, and it would hold a run slot.
  */
 export const EXIT_GRACE_MS = 30_000;
+
+/** The SDK's plan-usage call (#307): experimental, its name will change when it is stabilised (sdk.d.ts). */
+const USAGE_METHOD = "usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET";
 /**
  * How long a message sent at the end of a turn may wait for Claude Code to take it in as the
  * next turn (#124). After that it is recorded as not delivered and the turn's result applies.
@@ -1478,6 +1490,9 @@ export class AgentHost {
           interrupt: fn<[], unknown>("interrupt"),
           setModel: fn<[string?], void>("setModel"),
           supportedModels: fn<[], unknown>("supportedModels"),
+          getContextUsage: fn<[{ detail?: "summary" | "full" }?], unknown>("getContextUsage"),
+          usage: fn<[{ skipBehaviors?: boolean }?], unknown>(USAGE_METHOD),
+          supportedCommands: fn<[], unknown>("supportedCommands"),
         };
       }
       void this.consume(rec, live, q);
@@ -1491,6 +1506,68 @@ export class AgentHost {
       if (live.ending) this.finish(rec, live, undefined);
       else go();
     });
+  }
+
+  /**
+   * Ask Claude Code for the agent's context use and the plan's usage (#307). Each answer is kept on
+   * the record with the time it was asked; a failure is kept as `unread` with why, never a zero.
+   * An answer is dropped if the record is no longer this host's or already has a newer reading.
+   */
+  private readUsage(rec: AgentRecord, live: Live): void {
+    const at = new Date().toISOString();
+    const mine = () => this.agents.get(rec.id) === rec;
+    const ctx = live.query?.getContextUsage;
+    const keepCtx = (r: ContextReading) => {
+      if (!mine() || (rec.context && rec.context.at > at)) return;
+      rec.context = r;
+      this.changed(rec);
+    };
+    if (!ctx) keepCtx({ at, unread: "this Claude Code does not offer getContextUsage" });
+    else void ctx({ detail: "summary" }).then((raw) => keepCtx(contextReading(raw, at)), (e: unknown) => keepCtx(contextUnread(e, at)));
+    const use = live.query?.usage;
+    const keepUse = (u: PlanUsage) => {
+      if (!mine() || (rec.planUsage && rec.planUsage.at > at)) return;
+      rec.planUsage = u;
+      this.changed(rec);
+    };
+    if (!use) keepUse({ at, unread: `this Claude Code does not offer ${USAGE_METHOD}` });
+    else void use({ skipBehaviors: true }).then((raw) => keepUse(planUsage(raw, at)), (e: unknown) => keepUse(planUnread(e, at)));
+  }
+
+  /** Ask the session for its slash commands (#309); a later commands_changed replaces the list. */
+  private askCommands(rec: AgentRecord, live: Live): void {
+    const ask = live.query?.supportedCommands;
+    const at = new Date().toISOString();
+    if (!ask) {
+      live.commands = { at, unread: "this Claude Code does not offer supportedCommands" };
+      return;
+    }
+    void ask().then(
+      (raw) => {
+        if (live.commands && live.commands.at > at) return;
+        const list = agentCommands(raw);
+        live.commands = list ? { at, list } : { at, unread: "Claude Code's answer was not a command list" };
+      },
+      (e: unknown) => {
+        if (!live.commands || live.commands.at <= at) live.commands = { at, unread: String((e as Error)?.message ?? e).slice(0, 300) };
+      },
+    );
+  }
+
+  /**
+   * The slash commands a running agent's session offers (#309), as last read from it. 409 when it
+   * is not running here (only a live session can say), with why.
+   */
+  commands(id: string): { at: string; commands: AgentCommand[] } | { at?: string; commands: null; unread: string } {
+    const live = this.live.get(id);
+    const rec = live ? this.agents.get(id) : this.find(id);
+    if (!rec) throw new HostError(404, `no agent ${id}`);
+    if (!live) this.refuseElsewhere(rec, "list its commands");
+    if (!live || live.ending || this.isExiting(live)) throw new HostError(409, "the agent is not running, so its session cannot list its commands; resume it to use one");
+    const c = live.commands;
+    if (!c) return { commands: null, unread: "Claude Code has not started yet, so its commands are not known" };
+    if ("unread" in c) return { at: c.at, commands: null, unread: c.unread };
+    return { at: c.at, commands: c.list };
   }
 
   /** A turn ended: take its checkpoint (#248), noting if the next turn began before it was done. */
@@ -1552,8 +1629,22 @@ export class AgentHost {
           (e: unknown) => console.error(`[agents] ${rec.id}: the model list could not be read:`, (e as Error)?.message ?? e),
         );
       }
+      // Its slash commands (#309), asked at each init: Claude Code starts a new one after /compact.
+      this.askCommands(rec, live);
       if (rec.status === "starting") this.setStatus(rec, "working");
       else this.changed(rec);
+      return;
+    }
+    if (m.type === "system" && m.subtype === "commands_changed") {
+      const list = agentCommands((m as { commands?: unknown }).commands);
+      live.commands = list ? { at: new Date().toISOString(), list } : { at: new Date().toISOString(), unread: "Claude Code's commands_changed message had no command list" };
+      return;
+    }
+    // Claude Code compacted the conversation (#307, #309): by /compact or on its own.
+    if (m.type === "system" && m.subtype === "compact_boundary") {
+      rec.compactions = (rec.compactions ?? 0) + 1;
+      rec.lastCompact = compaction((m as { compact_metadata?: unknown }).compact_metadata, new Date().toISOString());
+      this.changed(rec);
       return;
     }
     // Claude Code says when its mode changes mid-session (system/status, sdk.d.ts SDKStatusMessage):
@@ -1570,6 +1661,11 @@ export class AgentHost {
     if (m.type === "result") {
       live.sawResult = true;
       rec.costEstimateUsd = m.total_cost_usd;
+      // The turn's tokens, and its context and the plan's usage as Claude Code measures them now,
+      // asked before the prompt stream closes (#307): the process exits soon after.
+      const tokens = turnTokens((m as { usage?: unknown }).usage, new Date().toISOString());
+      if (tokens) rec.lastTurn = tokens;
+      this.readUsage(rec, live);
       // The turn an interrupt cut short (#304): Claude Code ends it with an error result (seen:
       // error_during_execution, terminal_reason aborted_streaming) and its session stays open. The
       // run waits for your message instead of ending. A turn that finished before the interrupt

@@ -116,3 +116,14 @@
 .aw-turn-st.D { color: var(--red); }
 .aw-turn-st.M, .aw-turn-st.T { color: var(--yellow); }
 .aw-undo { border: 1px solid var(--red); border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+
+/* Context use, tokens and compactions (#307); the session's commands (#309). */
+.aw-usage { margin: 4px 0 6px; font-size: 12px; }
+.aw-usage-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.aw-ctxbar { width: 120px; height: 8px; border: 1px solid var(--sh-line); border-radius: 2px; overflow: hidden; flex: none; }
+.aw-ctxbar > span { display: block; height: 100%; background: var(--green); }
+.aw-ctxbar.warn > span { background: var(--yellow); }
+.aw-ctxbar.none { opacity: 0.4; }
+.aw-cmds { display: flex; flex-direction: column; gap: 2px; font-size: 12px; max-height: 260px; overflow-y: auto; }
+.aw-cmd { text-align: left; background: none; border: 0; color: inherit; font: inherit; padding: 2px 4px; cursor: pointer; }
+.aw-cmd.pick:hover { background: var(--sh-line); }
