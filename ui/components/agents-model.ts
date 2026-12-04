@@ -17,6 +17,7 @@
  * Nothing is dropped silently: whatever could not be placed is counted in `unplaced`.
  */
 import type { Compaction, ContextReading, PlanUsage, TurnTokens } from "../../shared/agent-usage";
+import type { AgentTask, McpReading, TaskHold } from "../../shared/agent-tasks";
 import { modeLine } from "../../shared/agent-modes";
 import type { CliRecord, HookLogRow, MeterRow } from "../../shared/agents-screen-types";
 import { messagesIn, type DeliveryState } from "../../shared/agent-messages";
@@ -656,6 +657,11 @@ export interface HostAgent {
   compactions?: number;
   lastCompact?: Compaction;
   planUsage?: PlanUsage;
+  /** Its background tasks while its Claude Code runs (#312), and the hold that keeps a finished agent's session open for them. */
+  tasks?: AgentTask[];
+  hold?: TaskHold;
+  /** Its MCP servers' state, as its session last reported it (#313). */
+  mcp?: McpReading;
   pendingPermissions: { requestId: string; toolName: string; input: Record<string, unknown>; askedAt: string; decisionReason?: string; blockedPath?: string; toolUseId?: string; subagent?: { id: string; type?: string; description?: string } }[];
 }
 

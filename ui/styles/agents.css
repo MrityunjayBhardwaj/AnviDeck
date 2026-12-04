@@ -127,3 +127,10 @@
 .aw-cmds { display: flex; flex-direction: column; gap: 2px; font-size: 12px; max-height: 260px; overflow-y: auto; }
 .aw-cmd { text-align: left; background: none; border: 0; color: inherit; font: inherit; padding: 2px 4px; cursor: pointer; }
 .aw-cmd.pick:hover { background: var(--sh-line); }
+
+/* Background tasks (#312) and MCP servers (#313) on an agent's card */
+.aw-tasks, .aw-mcp { margin: 4px 0; font-size: 12px; }
+.aw-task, .aw-mcp-row { padding: 1px 0 1px 10px; border-left: 2px solid var(--sh-line); }
+.aw-task.ended { opacity: 0.7; }
+.aw-mcp-row.failed, .aw-mcp-row.needs-auth { border-left-color: var(--yellow); }
+.aw-mcp-ok summary { cursor: pointer; }

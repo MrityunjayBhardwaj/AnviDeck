@@ -1,4 +1,5 @@
 import type { Compaction, ContextReading, PlanUsage, TurnTokens } from "../../shared/agent-usage";
+import type { McpReading } from "../../shared/agent-tasks";
 import type { AgentMode } from "../../shared/agent-modes";
 import type { GithubAccess } from "../../shared/github-access";
 import type { Effort } from "../../shared/agent-run-options";
@@ -167,6 +168,8 @@ export interface AgentRecord {
   lastCompact?: Compaction;
   /** The plan's usage windows, as its session last read them (#307). */
   planUsage?: PlanUsage;
+  /** Its MCP servers and their state, as its session last reported them (#313); never their configuration. */
+  mcp?: McpReading;
   createdAt: string;
   updatedAt: string;
   runs: number;
