@@ -16,6 +16,7 @@
  * Writes go through ui/write.ts only. All text from agents is set as text, never as HTML.
  */
 import { compactText, contextText, matchCommands, planText, turnText, type AgentCommand, type PlanUsage } from "../../shared/agent-usage";
+import { holdText, mcpServerText, mcpText, shownTasks, taskText } from "../../shared/agent-tasks";
 import { modeLine } from "../../shared/agent-modes";
 import { inDesktop, write, WriteError } from "../write";
 import { type NotifyKind, type NotifyRead } from "../../shared/notifications";
@@ -480,6 +481,92 @@ function usageBlock(a: HostAgent, out: HTMLElement): HTMLElement {
   return box;
 }
 
+/** Run one write from a card's button, saying what happened in the card's line. */
+async function cardWrite(out: HTMLElement, b: HTMLButtonElement, label: string, url: string, done: string): Promise<void> {
+  b.disabled = true;
+  out.className = "aw-composer-out aw-note";
+  out.textContent = `${label}…`;
+  try {
+    await write("POST", url);
+    out.className = "aw-composer-out aw-ok";
+    out.textContent = done;
+  } catch (e) {
+    out.className = "aw-composer-out aw-err";
+    out.textContent = `${label} refused: ${(e as Error).message}`;
+  } finally {
+    b.disabled = false;
+  }
+}
+
+/**
+ * Its background tasks (#312), while its Claude Code runs here: each with Stop while the session
+ * can still stop one, and, once its turn is over, how long AnviDeck keeps it open for them.
+ */
+function tasksBlock(a: HostAgent, out: HTMLElement): HTMLElement | null {
+  const list = shownTasks(a.tasks ?? []);
+  if (!list.length && !a.hold) return null;
+  const box = el("div", "aw-tasks");
+  box.dataset.tasks = a.id;
+  const base = `/api/agents/${encodeURIComponent(a.id)}`;
+  const running = list.filter((t) => t.running).length;
+  if (a.hold) {
+    const note = el("div", a.hold.kept ? "aw-note" : "aw-warn", holdText(a.hold, running, a.status));
+    note.dataset.hold = a.hold.kept ? "kept" : (a.hold.endsBy ?? "");
+    if (!a.hold.kept && running) {
+      const k = el("button", "aw-btn sm", "Keep running");
+      k.dataset.act = "keep-running";
+      k.title = "Don't end its Claude Code at the limit: it keeps a run slot until its tasks end and Claude Code has reported them, or you stop it.";
+      k.onclick = () => void cardWrite(out, k, "Keep running", `${base}/tasks/keep`, "Kept running: AnviDeck no longer ends it at the limit.");
+      note.append(" ", k);
+    }
+    box.append(note);
+  } else if (a.exiting && running) {
+    box.append(el("div", "aw-warn", `Its session is closing: ${running === 1 ? "this task ends" : "these tasks end"} with it.`));
+  }
+  const canStop = a.running && !a.exiting && !a.runsElsewhere;
+  for (const t of list) {
+    const row = el("div", `aw-task${t.running ? "" : " ended"}`, el("span", "", taskText(t)));
+    row.dataset.task = t.id;
+    if (t.running && canStop && !t.stopAsked) {
+      const b = el("button", "aw-btn sm", "Stop");
+      b.dataset.act = "stop-task";
+      b.title = "Stop only this task, as in the terminal's /tasks; the agent keeps running";
+      b.onclick = () => void cardWrite(out, b, "Stop task", `${base}/tasks/${encodeURIComponent(t.id)}/stop`, "Asked Claude Code to stop the task; the card shows when it has ended.");
+      row.append(" ", b);
+    }
+    box.append(row);
+  }
+  return box;
+}
+
+/** Its MCP servers and their state (#313), each failed one with Reconnect while its session answers. */
+function mcpBlock(a: HostAgent, out: HTMLElement): HTMLElement {
+  const m = mcpText(a.mcp);
+  const box = el("div", "aw-mcp");
+  box.dataset.mcp = a.id;
+  const head = el("div", m.tone === "bad" ? "aw-err" : m.tone === "warn" ? "aw-warn" : "aw-note", m.text);
+  box.append(head);
+  const canAct = a.running && !a.exiting && !a.runsElsewhere;
+  // Connected ones are counted in the line; the others are listed, with what to do.
+  for (const s of m.servers.filter((x) => x.status !== "connected")) {
+    const row = el("div", `aw-mcp-row ${s.status}`, el("span", "", mcpServerText(s)));
+    row.dataset.server = s.name;
+    if (canAct && s.status === "failed") {
+      const b = el("button", "aw-btn sm", "Reconnect");
+      b.dataset.act = "mcp-reconnect";
+      b.onclick = () => void cardWrite(out, b, `Reconnect ${s.name}`, `/api/agents/${encodeURIComponent(a.id)}/mcp/${encodeURIComponent(s.name)}/reconnect`, `${s.name}: Claude Code reconnected it; the line shows its state as read again.`);
+      row.append(" ", b);
+    }
+    box.append(row);
+  }
+  if (m.servers.some((x) => x.status === "connected")) {
+    const names = m.servers.filter((x) => x.status === "connected").map(mcpServerText);
+    const d = el("details", "aw-mcp-ok", el("summary", "aw-note", "connected"), ...names.map((n) => el("div", "aw-note", n)));
+    box.append(d);
+  }
+  return box;
+}
+
 /** Compact (#309): /compact as a message; a finished agent offers to resume with it instead. */
 async function compactAgent(a: HostAgent, out: HTMLElement, b: HTMLButtonElement): Promise<void> {
   b.disabled = true;
@@ -696,7 +783,9 @@ function controls(a: HostAgent, out: HTMLElement): HTMLElement {
     // Its model too, from its next turn (#305).
     box.append(modelControl(a), " ");
     // Interrupt (#304), as Esc in the terminal: its turn stops, the session stays for your message.
-    if (a.interrupted) {
+    if (a.hold) {
+      // Its turn is over and background tasks keep it open (#312): nothing to interrupt.
+    } else if (a.interrupted) {
       const note = el("span", "aw-note aw-warn", "interrupted: your next message goes on from here ");
       note.dataset.interrupted = a.interrupted;
       box.append(note);
@@ -966,6 +1055,9 @@ function hostCard(a: HostAgent, compact: boolean): HTMLElement {
   }
   if (a.reason && !a.running) card.append(el("div", `aw-note ${a.status === "failed" ? "aw-err" : ""}`, a.reason));
   card.append(usageBlock(a, out));
+  const tasks = tasksBlock(a, out);
+  if (tasks) card.append(tasks);
+  if (a.running || a.mcp) card.append(mcpBlock(a, out));
   if (compact && tl?.plan) card.append(planBlock(tl, true));
   // Its parked permission requests, each with Allow and Deny: the same cards as Home's.
   const perms = agentRequests(a as unknown as AskingAgent);

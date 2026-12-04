@@ -187,6 +187,11 @@ export function agentRoutes(
   });
   // Interrupt (#304): the agent's turn is cut short, its session stays open for your next message.
   r.post("/:id/interrupt", (c) => c.json(host.interrupt(c.req.param("id"))));
+  // Its background tasks (#312): stop one, or keep a finished agent's Claude Code running for them.
+  r.post("/:id/tasks/keep", (c) => c.json(host.keepRunning(c.req.param("id"))));
+  r.post("/:id/tasks/:taskId/stop", async (c) => c.json(await host.stopTask(c.req.param("id"), c.req.param("taskId"))));
+  // Reconnect one of its MCP servers (#313).
+  r.post("/:id/mcp/:name/reconnect", async (c) => c.json(await host.reconnectMcp(c.req.param("id"), c.req.param("name"))));
   // Change a running agent's model (#305): { model }, one Claude Code offers ("" for its default).
   r.post("/:id/model", async (c) => {
     const b = await body(c);

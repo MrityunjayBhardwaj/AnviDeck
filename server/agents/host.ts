@@ -1,4 +1,5 @@
 import { randomUUID, type UUID } from "node:crypto";
+import { liveTaskSet, mcpServers, type AgentTask, type McpReading, type TaskHold } from "../../shared/agent-tasks";
 import { agentCommands, compaction, contextReading, contextUnread, planUnread, planUsage, turnTokens, type AgentCommand, type ContextReading, type PlanUsage } from "../../shared/agent-usage";
 import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
@@ -157,6 +158,18 @@ interface Live {
    * subagent parks carries only this id; the card names it from here.
    */
   subagents: Map<string, { type?: string; description?: string }>;
+  /** Its background tasks (#312), by id: the live set from background_tasks_changed, and the last ones that ended. */
+  tasks: Map<string, AgentTask>;
+  /** The command of each Bash call made in the background, by tool_use id, to name its task (#312). */
+  bashCommands: Map<string, string>;
+  /**
+   * The turn is over but background tasks still run (#312): the prompt stream stays open, so a task
+   * can be stopped (stopTask is not answered once it closes, seen 2026-12-04) and Claude Code can
+   * take the turn it takes to report a task that ends. Ended at `endsBy` unless kept.
+   */
+  hold?: TaskHold & { timer?: ReturnType<typeof setTimeout> };
+  /** How many times this run re-asked its MCP servers' state while some were still connecting (#313). */
+  mcpAsks: number;
   /**
    * When the turn's result was applied and the prompt stream closed: the agent is done (or
    * failed) and its Claude Code process is exiting. From here its result stands (#114).
@@ -178,6 +191,9 @@ interface Live {
     getContextUsage?: (opts?: { detail?: "summary" | "full" }) => Promise<unknown>;
     usage?: (opts?: { skipBehaviors?: boolean }) => Promise<unknown>;
     supportedCommands?: () => Promise<unknown>;
+    stopTask?: (taskId: string) => Promise<void>;
+    mcpServerStatus?: () => Promise<unknown>;
+    reconnectMcpServer?: (name: string) => Promise<void>;
   };
   /** The session's slash commands (#309): from supportedCommands() at each init, replaced by each commands_changed. */
   commands?: { at: string; list: AgentCommand[] } | { at: string; unread: string };
@@ -227,6 +243,10 @@ export type AgentView = AgentRecord & {
   interrupted?: string;
   /** An interrupt is on its way to Claude Code (#304), sent when. */
   interrupting?: string;
+  /** Its background tasks while its Claude Code runs here (#312): running ones, then the last that ended. */
+  tasks?: AgentTask[];
+  /** Its turn is over and background tasks keep its session open (#312). */
+  hold?: TaskHold;
 };
 
 export interface HostDeps {
@@ -262,8 +282,9 @@ export interface HostDeps {
 
 /**
  * How long Claude Code may keep running after the agent's result before AnviDeck ends it (#105).
- * It normally exits within seconds; one that keeps going is running a background task the agent
- * started, which nobody will read once the turn is over, and it would hold a run slot.
+ * It normally exits within seconds. While background tasks it listed still run, its session is held
+ * open for them for this long, unless you keep it running (#312); one that keeps going without a
+ * listed task would only hold a run slot.
  */
 export const EXIT_GRACE_MS = 30_000;
 
@@ -1042,7 +1063,7 @@ export class AgentHost {
       // message is not delivered, the result stands, and the process is ended now.
       for (const u of live.undelivered) this.record(id, "host", { event: "message-not-delivered", messageId: u, reason: `${reason} before Claude Code took it in` });
       live.undelivered.clear();
-      this.maybeEndTurn(rec, live);
+      this.maybeEndTurn(rec, live, true);
       this.cutOff(id, live, `${reason} after its result; the result stands`);
       return this.view(rec);
     }
@@ -1393,11 +1414,13 @@ export class AgentHost {
       }
       return { ...rest, running: false, pendingPermissions };
     }
+    const tasks = shownTasksOf(live);
     if (this.isExiting(live)) {
       const endsBy = new Date(Date.parse(live.exitingSince!) + this.exitGraceMs).toISOString();
-      return { ...a, running: true, pendingPermissions, exiting: { since: live.exitingSince!, endsBy } };
+      return { ...a, running: true, pendingPermissions, exiting: { since: live.exitingSince!, endsBy }, ...tasks };
     }
-    return { ...a, running: true, pendingPermissions, ...(live.interrupted ? { interrupted: live.interrupted } : {}), ...(live.interrupting ? { interrupting: live.interrupting } : {}) };
+    const hold = live.hold ? { hold: { since: live.hold.since, ...(live.hold.endsBy ? { endsBy: live.hold.endsBy } : {}), ...(live.hold.kept ? { kept: live.hold.kept } : {}) } } : {};
+    return { ...a, running: true, pendingPermissions, ...(live.interrupted ? { interrupted: live.interrupted } : {}), ...(live.interrupting ? { interrupting: live.interrupting } : {}), ...tasks, ...hold };
   }
 
   private launch(rec: AgentRecord, prompt: string, claude: ClaudeBinary, resumeId: string | undefined, github: GithubAccess): void {
@@ -1419,6 +1442,9 @@ export class AgentHost {
       turnOpen: true,
       turnsStarted: 1,
       subagents: new Map(),
+      tasks: new Map(),
+      bashCommands: new Map(),
+      mcpAsks: 0,
       timers: new Set(),
     };
     // Registered before any await, so two starts in one tick cannot both pass the cap.
@@ -1493,6 +1519,9 @@ export class AgentHost {
           getContextUsage: fn<[{ detail?: "summary" | "full" }?], unknown>("getContextUsage"),
           usage: fn<[{ skipBehaviors?: boolean }?], unknown>(USAGE_METHOD),
           supportedCommands: fn<[], unknown>("supportedCommands"),
+          stopTask: fn<[string], void>("stopTask"),
+          mcpServerStatus: fn<[], unknown>("mcpServerStatus"),
+          reconnectMcpServer: fn<[string], void>("reconnectMcpServer"),
         };
       }
       void this.consume(rec, live, q);
@@ -1599,6 +1628,10 @@ export class AgentHost {
   private ingest(rec: AgentRecord, live: Live, m: SDKMessage): void {
     if (live.undelivered.size) this.noteDelivery(rec, live, m);
     if (this.noteSubagent(live, m) && live.pending.size) this.changed(rec);
+    // A finished agent's background task ended and Claude Code takes a turn to report it (#312):
+    // seen as a new init, then its reply. The agent works again.
+    if (live.hold && ((m.type === "system" && m.subtype === "init") || (m.type === "assistant" && !m.parent_tool_use_id))) this.taskTurn(rec, live);
+    if (this.noteTask(rec, live, m)) return;
     if (m.type === "system" && m.subtype === "init") {
       live.sawInit = true;
       rec.sessionId = m.session_id;
@@ -1631,6 +1664,10 @@ export class AgentHost {
       }
       // Its slash commands (#309), asked at each init: Claude Code starts a new one after /compact.
       this.askCommands(rec, live);
+      // Its MCP servers (#313): as init lists them (most still connecting), then as it answers.
+      const servers = mcpServers((m as { mcp_servers?: unknown }).mcp_servers);
+      if (servers) this.keepMcp(rec, { at: new Date().toISOString(), from: "init", servers });
+      this.askMcp(rec, live);
       if (rec.status === "starting") this.setStatus(rec, "working");
       else this.changed(rec);
       return;
@@ -1666,6 +1703,7 @@ export class AgentHost {
       const tokens = turnTokens((m as { usage?: unknown }).usage, new Date().toISOString());
       if (tokens) rec.lastTurn = tokens;
       this.readUsage(rec, live);
+      this.askMcp(rec, live);
       // The turn an interrupt cut short (#304): Claude Code ends it with an error result (seen:
       // error_during_execution, terminal_reason aborted_streaming) and its session stays open. The
       // run waits for your message instead of ending. A turn that finished before the interrupt
@@ -1755,25 +1793,299 @@ export class AgentHost {
    * The turn is over and nothing sent is still waiting: close the prompt stream so the process
    * exits (see header), and take the turn's status. True when it did.
    */
-  private maybeEndTurn(rec: AgentRecord, live: Live): boolean {
+  private maybeEndTurn(rec: AgentRecord, live: Live, force = false): boolean {
     // Interrupted (#304): the session stays open for your next message, however long that takes.
     if (!live.turnOver || live.undelivered.size || !live.input.open || live.ending || live.interrupted) return false;
+    // Background tasks still run (#312): the session stays open for them, within the limit.
+    if (!force && runningTasks(live).length) {
+      this.holdForTasks(rec, live);
+      return true;
+    }
+    this.endHold(live);
     live.input.end();
     rec.status = live.turnOver.status;
     rec.reason = live.turnOver.reason;
     live.exitingSince = new Date().toISOString();
-    // Claude Code exits within seconds unless a background task keeps it going: past the grace
-    // it is ended, so a finished agent never holds a run slot for long (#105).
+    // Claude Code exits within seconds; listed background tasks hold it open above (#312). Past the
+    // grace it is ended anyway, so a finished agent never holds a run slot for long (#105).
     const t = setTimeout(() => {
       live.timers.delete(t);
       if (this.live.get(rec.id) !== live || !this.isExiting(live)) return;
-      this.cutOff(rec.id, live, `Claude Code was still running ${Math.round(this.exitGraceMs / 1000)} s after the agent's result (a background task it started, for example); AnviDeck ended it so it no longer holds a run slot. The result stands`);
+      this.cutOff(rec.id, live, `Claude Code was still running ${Math.round(this.exitGraceMs / 1000)} s after the agent's result and its input had closed (no background task it listed was running); AnviDeck ended it so it no longer holds a run slot. The result stands`);
       this.changed(rec);
     }, this.exitGraceMs);
     t.unref?.();
     live.timers.add(t);
     this.changed(rec);
     return true;
+  }
+
+  /**
+   * Keep what Claude Code says about its background tasks (#312). True when the message was a task
+   * message (nothing else in it concerns the run). The live set is the authority on what runs;
+   * task_started, task_progress, task_updated and task_notification add detail and how one ended.
+   */
+  private noteTask(rec: AgentRecord, live: Live, m: SDKMessage): boolean {
+    const o = m as unknown as Record<string, unknown>;
+    const now = new Date().toISOString();
+    if (o.type === "assistant") {
+      // A Bash call made in the background: its command names the task it starts.
+      const content = (o.message as { content?: unknown } | undefined)?.content;
+      if (Array.isArray(content)) {
+        for (const b of content as Record<string, unknown>[]) {
+          const inp = (b.input ?? {}) as Record<string, unknown>;
+          if (b.type === "tool_use" && b.name === "Bash" && inp.run_in_background === true && typeof b.id === "string" && typeof inp.command === "string") {
+            live.bashCommands.set(b.id, inp.command.slice(0, 300));
+            if (live.bashCommands.size > 200) live.bashCommands.delete(live.bashCommands.keys().next().value!);
+          }
+        }
+      }
+      return false;
+    }
+    if (o.type !== "system" || typeof o.subtype !== "string") return false;
+    const id = typeof o.task_id === "string" ? o.task_id : undefined;
+    const ended = (t: AgentTask, status: string, summary?: string) => {
+      t.running = false;
+      if (!t.ended || t.ended.status === "ended" || status !== "ended") t.ended = { status, at: now, ...(summary ? { summary: summary.slice(0, 300) } : t.ended?.summary ? { summary: t.ended.summary } : {}) };
+    };
+    switch (o.subtype) {
+      case "background_tasks_changed": {
+        const set = liveTaskSet(o.tasks);
+        if (!set) return true;
+        const ids = new Set<string>();
+        for (const x of set) {
+          if (x.ambient) continue;
+          ids.add(x.id);
+          const t = live.tasks.get(x.id);
+          if (t) {
+            t.running = true;
+            t.ended = undefined;
+            if (x.description) t.description = x.description;
+          } else live.tasks.set(x.id, { id: x.id, type: x.type, description: x.description, running: true, seenAt: now });
+        }
+        for (const t of live.tasks.values()) if (t.running && !ids.has(t.id)) ended(t, "ended");
+        this.pruneTasks(live);
+        this.tasksMoved(rec, live);
+        return true;
+      }
+      case "task_started": {
+        const t = id ? live.tasks.get(id) : undefined;
+        const cmd = typeof o.tool_use_id === "string" ? live.bashCommands.get(o.tool_use_id) : undefined;
+        if (t && cmd) t.command = cmd;
+        else if (id && cmd && o.is_backgrounded === true) live.tasks.set(id, { id, type: String(o.task_type ?? "task"), description: String(o.description ?? ""), running: true, seenAt: now, command: cmd });
+        if (t || cmd) this.changed(rec);
+        // A subagent's task_started also names it (#267): noteSubagent has read it already.
+        return true;
+      }
+      case "task_progress": {
+        const t = id ? live.tasks.get(id) : undefined;
+        if (t && typeof o.summary === "string" && o.summary.trim()) {
+          t.progress = o.summary.slice(0, 200);
+          this.changed(rec);
+        }
+        return true;
+      }
+      case "task_updated": {
+        const t = id ? live.tasks.get(id) : undefined;
+        const st = (o.patch as { status?: unknown } | undefined)?.status;
+        if (t && typeof st === "string" && st !== "running" && st !== "pending" && st !== "paused") {
+          ended(t, st);
+          this.changed(rec);
+        }
+        return true;
+      }
+      case "task_notification": {
+        const t = id ? live.tasks.get(id) : undefined;
+        if (t) {
+          ended(t, String(o.status ?? "ended"), typeof o.summary === "string" ? o.summary : undefined);
+          this.changed(rec);
+        }
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+
+  /** Keep the last few ended tasks only. */
+  private pruneTasks(live: Live): void {
+    const done = [...live.tasks.values()].filter((t) => !t.running);
+    for (const t of done.slice(0, Math.max(0, done.length - 5))) live.tasks.delete(t.id);
+  }
+
+  /** The live set changed: a held agent whose tasks have all ended gets a fresh window to report them. */
+  private tasksMoved(rec: AgentRecord, live: Live): void {
+    if (live.hold && runningTasks(live).length === 0) {
+      this.record(rec.id, "host", { event: "tasks-ended-after-result" });
+      live.hold.kept = undefined;
+      this.armHold(rec, live);
+    }
+    this.changed(rec);
+  }
+
+  /**
+   * The turn is over and background tasks run (#312): the turn's status applies, the prompt stream
+   * stays open, and AnviDeck ends Claude Code at the limit unless you keep it running.
+   */
+  private holdForTasks(rec: AgentRecord, live: Live): void {
+    rec.status = live.turnOver!.status;
+    rec.reason = live.turnOver!.reason;
+    if (!live.hold) {
+      live.hold = { since: new Date().toISOString() };
+      this.record(rec.id, "host", { event: "held-for-tasks", tasks: runningTasks(live).map((t) => ({ id: t.id, description: t.description })) });
+      this.armHold(rec, live);
+    }
+    this.changed(rec);
+  }
+
+  /** (Re)start the hold's limit from now. */
+  private armHold(rec: AgentRecord, live: Live): void {
+    const h = live.hold;
+    if (!h) return;
+    if (h.timer) {
+      clearTimeout(h.timer);
+      live.timers.delete(h.timer);
+    }
+    h.endsBy = new Date(Date.now() + this.exitGraceMs).toISOString();
+    const t = setTimeout(() => {
+      live.timers.delete(t);
+      // Keep running clears this timer; a later arm (its tasks ended) starts a fresh one.
+      if (this.live.get(rec.id) !== live || live.hold !== h || live.ending) return;
+      const still = runningTasks(live);
+      if (!this.maybeEndTurn(rec, live, true)) return;
+      if (still.length) {
+        const names = still.map((x) => x.command ?? (x.description || x.id)).join("; ");
+        this.cutOff(rec.id, live, `Claude Code still ran ${still.length === 1 ? "a background task" : `${still.length} background tasks`} (${names}) ${Math.round(this.exitGraceMs / 1000)} s after the agent's result, and you did not keep it running; AnviDeck ended it with ${still.length === 1 ? "that task" : "them"} so it no longer holds a run slot. The result stands`);
+        this.changed(rec);
+      }
+    }, this.exitGraceMs);
+    t.unref?.();
+    live.timers.add(t);
+    h.timer = t;
+  }
+
+  private endHold(live: Live): void {
+    if (live.hold?.timer) {
+      clearTimeout(live.hold.timer);
+      live.timers.delete(live.hold.timer);
+    }
+    live.hold = undefined;
+  }
+
+  /** Claude Code took a turn by itself to report a task that ended (#312): the agent works again. */
+  private taskTurn(rec: AgentRecord, live: Live): void {
+    this.endHold(live);
+    live.turnOver = undefined;
+    live.turnOpen = true;
+    live.turnsStarted += 1;
+    rec.status = live.pending.size ? "waiting" : "working";
+    rec.reason = undefined;
+    this.record(rec.id, "host", { event: "turn-started-by-claude-code", reason: "a background task ended and Claude Code reports it" });
+    this.changed(rec);
+  }
+
+  /**
+   * Keep a finished agent's Claude Code running past the limit while its background tasks run
+   * (#312). It holds a run slot until its tasks end and Claude Code has reported them, or you stop it.
+   */
+  keepRunning(id: string): AgentView {
+    const { rec, live } = this.running409(id, "keep it running");
+    if (!live.hold) throw new HostError(409, "the agent is not held open for background tasks: there is nothing to keep running");
+    if (live.hold.kept) return this.view(rec);
+    if (live.hold.timer) {
+      clearTimeout(live.hold.timer);
+      live.timers.delete(live.hold.timer);
+      live.hold.timer = undefined;
+    }
+    live.hold.kept = new Date().toISOString();
+    live.hold.endsBy = undefined;
+    this.record(id, "host", { event: "kept-running", tasks: runningTasks(live).map((t) => t.id) });
+    this.changed(rec);
+    return this.view(rec);
+  }
+
+  /** Stop one background task (#312), as in the terminal's /tasks. Claude Code reports how it ended. */
+  async stopTask(id: string, taskId: string): Promise<AgentView> {
+    const { rec, live } = this.running409(id, "stop one of its tasks");
+    if (!live.input.open) throw new HostError(409, "the agent's session is closing, so it can no longer stop one task; its tasks end with it");
+    const t = live.tasks.get(taskId);
+    if (!t || !t.running) throw new HostError(409, `no background task ${taskId} is running in this agent's session`);
+    const stop = live.query!.stopTask;
+    if (!stop) throw new HostError(409, "this Claude Code cannot stop a single task; stop the agent instead");
+    const at = new Date().toISOString();
+    try {
+      await withTimeout(stop(taskId), 15_000, "Claude Code did not answer within 15 s");
+    } catch (e) {
+      this.record(id, "host", { event: "task-stop-failed", taskId, reason: (e as Error)?.message ?? String(e) });
+      throw new HostError(502, `Claude Code did not stop the task: ${(e as Error)?.message ?? e}`);
+    }
+    t.stopAsked = at;
+    this.record(id, "host", { event: "task-stop-asked", taskId, ...(t.command ? { command: t.command } : {}) });
+    this.changed(rec);
+    return this.view(rec);
+  }
+
+  /** Keep an MCP reading unless a newer one is already kept (#313). */
+  private keepMcp(rec: AgentRecord, r: McpReading): void {
+    if (this.agents.get(rec.id) !== rec || (rec.mcp && rec.mcp.at > r.at)) return;
+    rec.mcp = r;
+    this.changed(rec);
+  }
+
+  /**
+   * Ask the session for its MCP servers' state (#313), while its prompt stream is open (once it
+   * closes, Claude Code does not answer). While some are still connecting it asks again, a few times.
+   */
+  private askMcp(rec: AgentRecord, live: Live): void {
+    const ask = live.query?.mcpServerStatus;
+    const at = new Date().toISOString();
+    if (!ask) {
+      if (live.query) this.keepMcp(rec, { at, unread: "this Claude Code does not offer mcpServerStatus" });
+      return;
+    }
+    if (!live.input.open) return;
+    void withTimeout(ask(), 15_000, "Claude Code did not answer within 15 s").then(
+      (raw) => {
+        const servers = mcpServers(raw);
+        this.keepMcp(rec, servers ? { at, from: "status", servers } : { at, unread: "Claude Code's answer was not a server list" });
+        if (servers?.some((x) => x.status === "pending") && live.mcpAsks < 6 && this.live.get(rec.id) === live) {
+          live.mcpAsks += 1;
+          const t = setTimeout(() => {
+            live.timers.delete(t);
+            if (this.live.get(rec.id) === live && !live.ending) this.askMcp(rec, live);
+          }, 5_000);
+          t.unref?.();
+          live.timers.add(t);
+        }
+      },
+      (e: unknown) => {
+        // A run that closed meanwhile keeps what it had: that is not a failed read of the servers.
+        if (this.live.get(rec.id) === live && live.input.open) this.keepMcp(rec, { at, unread: String((e as Error)?.message ?? e).slice(0, 300) });
+      },
+    );
+  }
+
+  /** Reconnect one of the agent's MCP servers (#313), as /mcp in the terminal; then read their state again. */
+  async reconnectMcp(id: string, name: string): Promise<AgentView> {
+    const { rec, live } = this.running409(id, "reconnect its MCP servers");
+    if (!live.input.open) throw new HostError(409, "the agent's session is closing, so Claude Code no longer answers; resume it first");
+    const r = rec.mcp;
+    if (!r || "unread" in r || !r.servers.some((x) => x.name === name)) throw new HostError(404, `the agent's session has not reported an MCP server named ${JSON.stringify(name)}`);
+    const go = live.query!.reconnectMcpServer;
+    if (!go) throw new HostError(409, "this Claude Code cannot reconnect an MCP server");
+    this.record(id, "host", { event: "mcp-reconnect-asked", server: name });
+    try {
+      await withTimeout(go(name), 30_000, "Claude Code did not answer within 30 s");
+    } catch (e) {
+      this.record(id, "host", { event: "mcp-reconnect-failed", server: name, reason: (e as Error)?.message ?? String(e) });
+      live.mcpAsks = 0;
+      this.askMcp(rec, live);
+      throw new HostError(502, `Claude Code could not reconnect ${name}: ${(e as Error)?.message ?? e}`);
+    }
+    this.record(id, "host", { event: "mcp-reconnected", server: name });
+    live.mcpAsks = 0;
+    this.askMcp(rec, live);
+    return this.view(rec);
   }
 
   /** Mark messages Claude Code reports as taken in (or turned away) by this frame. */
@@ -1791,6 +2103,12 @@ export class AgentHost {
         live.turnsStarted += 1;
       }
       live.turnOver = undefined;
+      // A finished agent held open for its tasks (#312): your message starts its next turn.
+      if (live.hold) {
+        this.endHold(live);
+        if (live.pending.size === 0) rec.status = "working";
+        rec.reason = undefined;
+      }
       // After an interrupt (#304) the message starts the next turn: the agent works again.
       if (live.interrupted) {
         live.interrupted = undefined;
@@ -2002,4 +2320,25 @@ export class AgentHost {
     this.emitFn({ type: "agent-message", data: { id, line } });
     return line;
   }
+}
+
+/** The background tasks still running in a run, ambient ones left out (#312). */
+function runningTasks(live: Live): AgentTask[] {
+  return [...live.tasks.values()].filter((t) => t.running);
+}
+
+/** The tasks a view shows (#312): running ones, then the last that ended; none, nothing. */
+function shownTasksOf(live: Live): { tasks?: AgentTask[] } {
+  if (!live.tasks.size) return {};
+  const all = [...live.tasks.values()];
+  return { tasks: [...all.filter((t) => t.running), ...all.filter((t) => !t.running)].map((t) => ({ ...t })) };
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number, why: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const t = new Promise<never>((_, no) => {
+    timer = setTimeout(() => no(new Error(why)), ms);
+    timer.unref?.();
+  });
+  return Promise.race([p, t]).finally(() => clearTimeout(timer));
 }
