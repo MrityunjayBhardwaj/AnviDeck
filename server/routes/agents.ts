@@ -155,6 +155,16 @@ export function agentRoutes(
   // Start an agent from an issue, in its own worktree (#78). The GET says what it would do, or
   // why it would refuse, without making anything; the POST does it.
   r.get("/from-issue/plan", async (c) => c.json(await fromIssue.plan(c.req.query())));
+  // Carry on a terminal session as an agent (#311): the GET says what Resume here and Fork here
+  // would do, or why each is refused, without starting anything; the POST does one of them.
+  r.get("/adopt/plan", (c) => c.json(host.adoptPlan(c.req.query("session"))));
+  r.post("/adopt", async (c) => {
+    const b = await body(c);
+    runAudit(c, b);
+    const d: Record<string, string> = { session: String(b.sessionId ?? ""), how: String(b.how ?? "") };
+    (c.set as (k: string, v: unknown) => void)(AUDIT_KEY, { ...((c.get as (k: string) => unknown)(AUDIT_KEY) as Record<string, string> | undefined), ...d });
+    return c.json(host.adopt({ sessionId: b.sessionId, how: b.how, prompt: b.prompt, mode: b.mode, confirm: b.confirm, githubAccess: b.githubAccess, model: b.model, effort: b.effort, extraDirs: b.extraDirs, images: b.images }), 201);
+  });
   // Push and open the PR for an agent (#268): what pressing would do (a read), then the write,
   // which pushes only the branch and commit the card showed.
   r.get("/:id/push-pr", async (c) => c.json(await pushPr.plan(c.req.param("id"))));

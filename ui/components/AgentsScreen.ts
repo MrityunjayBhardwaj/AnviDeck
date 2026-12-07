@@ -20,6 +20,8 @@ import { holdText, mcpServerText, mcpText, shownTasks, taskText } from "../../sh
 import { modeLine } from "../../shared/agent-modes";
 import { inDesktop, write, WriteError } from "../write";
 import { createImageTray, imageThumbs, type ImageTray } from "./image-attach";
+import { adoptPanel } from "./AdoptPanel";
+import { adoptedText } from "../../shared/agent-adopt";
 import { type NotifyKind, type NotifyRead } from "../../shared/notifications";
 import type { PushAnswer, PushPlanAnswer } from "../../shared/push-pr-types";
 import { agentRequests, keepCardsOf } from "./PermissionRequests";
@@ -1127,6 +1129,8 @@ function hostDetail(a: HostAgent): HTMLElement {
         ["issue", a.issue ? `#${a.issue}` : "none given"],
         ["folder", a.cwd],
         ["session", a.sessionId ?? "not reported yet"],
+        // Where it came from (#311): a terminal session it resumed or forked.
+        ...(a.from ? ([["came from", adoptedText(a.from)]] as [string, string][]) : []),
         ["model", a.model ?? "not reported yet"],
         // What was asked for (#305): the model, the effort and the extra folders it may work in.
         ["asked for", runOptionsLine(a)],
@@ -1168,7 +1172,9 @@ function terminalDetail(sid: string): HTMLElement {
   const replay = el("a", "aw-note", "Open the replay (changes, notes used)") as HTMLAnchorElement;
   replay.href = hashFor({ view: "replay", project: d.project ?? undefined, sid });
   card.append(el("div", "aw-card-head", el("span", "aw-dot view"), el("b", "", sid.slice(0, 8)), el("span", "aw-viewonly", "view only"),
-    el("span", "aw-note", "started in a terminal: AnviDeck cannot message, stop or answer it"), el("span", "r", replay)));
+    el("span", "aw-note", "started in a terminal: AnviDeck cannot message, stop or answer it, but can carry it on as an agent (below)"), el("span", "r", replay)));
+  // Resume here / Fork here (#311): only in the desktop window, where AnviDeck can act.
+  if (inDesktop()) card.append(adoptPanel(sid, (id) => (location.hash = hashFor({ project: d.project ?? undefined, agent: id }))));
   let tl: Timeline | null = null;
   if (s.state === "loading") card.append(el("div", "aw-note", "reading its transcript…"));
   else if (s.state === "error") card.append(el("div", "aw-err", `Could not read the session: ${s.error}`));

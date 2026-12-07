@@ -63,7 +63,7 @@ Set `HOST=0.0.0.0` only if you really want other machines on your network to rea
 |------|---------------|
 | 🏠 **Home** | What needs you, soonest first (permission requests answered in place, PRs with why they are or aren't ready to merge), the agents running now, and a dated health line. |
 | 🗺️ **Map** | Projects, design blocks, files and imports, with agents replayed on them. |
-| 🤖 **Agents** | A tab per agent and a 2×2 grid: its plan, its tool calls with the anvi hooks that ran, refusals, a message box, Stop and Resume, and a checkpoint per turn with Undo. Terminal sessions are view only. |
+| 🤖 **Agents** | A tab per agent and a 2×2 grid: its plan, its tool calls with the anvi hooks that ran, refusals, a message box, Stop and Resume, and a checkpoint per turn with Undo. Terminal sessions are view only, but each can be carried on as an agent with Resume here or Fork here. |
 | 🔀 **Changes** | A PR's files, the layers and boundaries it touches, the diff with the anvi context the agent received for each file, line comments that go back to the agent, which turn changed each file, the evidence and the self-review gaps. |
 | 📒 **Notes** | Catalogues by kind with search, which catalogue is used when, freshness and re-checks, grounding, and project memory with Promote. |
 | 📁 **Project** | Tabs: **Code** (the file tree coloured by layer, with refused edits and files agents touched; edits only to files no running agent is touching), **Design** (five lenses on the project's design), **History** (one timeline of agent turns, edits, refusals, rulings, commits and catalogue changes), **Work** (the board, Start agent, and each PR's checks; **Merge** is a button only you press). |
