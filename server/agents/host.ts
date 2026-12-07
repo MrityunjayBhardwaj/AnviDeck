@@ -935,6 +935,8 @@ export class AgentHost {
       runs: 0,
       messageCount: 0,
     };
+    // Its images are kept before it is claimed: one that cannot be kept leaves no agent behind (#308).
+    this.keepImages(rec.id, images);
     // Written under the registry's lock, after counting every server's running agents against the
     // cap, so two servers cannot both pass it (#225).
     this.claim("started", (agents) => {
@@ -943,7 +945,6 @@ export class AgentHost {
     });
     this.agents.set(rec.id, rec);
     this.seq.set(rec.id, 0);
-    this.keepImages(rec.id, images);
     this.launch(rec, prompt, claude, undefined, github, images);
     return this.view(rec);
   }
@@ -975,6 +976,8 @@ export class AgentHost {
     // A resume gets the setting as it is now, not as it was when the agent started.
     const github = this.requireGithubAccess();
     const claude = this.requireClaude();
+    // Its images are kept before it is claimed, as on a start (#308).
+    this.keepImages(id, images);
     // Claim it under the lock: if another server resumed it a moment ago, it now runs there. The
     // cap counts every server's running agents, read under the same lock (#225).
     const rec = this.claim("resumed", (agents) => {
@@ -995,7 +998,6 @@ export class AgentHost {
     const lines = this.registry.readTranscript(id).lines;
     run.messageCount = Math.max(run.messageCount, lines.length ? lines[lines.length - 1].seq : 0);
     this.seq.set(id, Math.max(run.messageCount, this.seq.get(id) ?? 0));
-    this.keepImages(id, images);
     if (!exiting) {
       this.launch(run, prompt, claude, run.sessionId, github, images);
       return this.view(run);

@@ -1,7 +1,7 @@
 // Images sent to an agent (#308). The fixtures are real files written by PIL (tests/fixtures/images):
 // PNG, baseline and progressive JPEG, GIF, and WebP in its three header kinds (VP8, VP8L, VP8X).
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
@@ -232,6 +232,23 @@ describe("an agent is sent images (#308)", () => {
     expect(resumed.prompt).toBe("");
     expect((resumed.images as unknown[]).length).toBe(1);
     host.stopAll("test over");
+  });
+
+  test("images that cannot be kept start nothing: 503, and no agent is left behind", () => {
+    const f = fakeClaude();
+    const dir = scratch();
+    const host = makeHost(f, dir);
+    writeFileSync(join(dir, "images"), "a file where the images folder should be");
+    let status = 0;
+    try {
+      host.start({ cwd: scratch(), prompt: "see", images: [upload("a-37x23.png", "image/png")] });
+    } catch (e) {
+      status = (e as HostError).status;
+      expect((e as Error).message).toContain("could not be kept");
+    }
+    expect(status).toBe(503);
+    expect(host.list()).toEqual([]);
+    expect(f.got).toHaveLength(0);
   });
 
   test("the GET serves an agent's own copy, typed, and nothing else", async () => {
