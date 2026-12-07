@@ -143,3 +143,7 @@
 .aw-img img { display: block; max-width: 180px; max-height: 120px; border: 1px solid var(--sh-line); border-radius: 6px; background: var(--bg-0); }
 .aw-img-x { position: absolute; top: 2px; right: 2px; background: var(--bg-0); color: var(--sh-ink); border: 1px solid var(--sh-line); border-radius: 4px; cursor: pointer; padding: 0 5px; }
 .aw-img-note { font-size: 12px; }
+
+/* Carry a terminal session on as an agent (#311). */
+.aw-adopt { display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--sh-line); border-radius: 8px; padding: 8px 10px; margin: 6px 0 10px; }
+.aw-adopt textarea { flex: 1; background: var(--bg-0); border: 1px solid var(--sh-line); border-radius: 8px; padding: 7px 10px; color: var(--sh-ink); font: inherit; resize: vertical; }

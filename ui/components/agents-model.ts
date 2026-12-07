@@ -16,6 +16,7 @@
  *                 file and time, else counted as not placed.
  * Nothing is dropped silently: whatever could not be placed is counted in `unplaced`.
  */
+import { adoptedText, type AdoptedFrom } from "../../shared/agent-adopt";
 import type { ImageRef } from "../../shared/agent-images";
 import type { Compaction, ContextReading, PlanUsage, TurnTokens } from "../../shared/agent-usage";
 import type { AgentTask, McpReading, TaskHold } from "../../shared/agent-tasks";
@@ -347,6 +348,9 @@ export function buildTimeline(input: TimelineInput): Timeline {
       if (ev === "started" || ev === "resumed") {
         items.push({ kind: "you", at: l.at, text: str(m.prompt), ...(Array.isArray(m.images) && m.images.length ? { images: m.images as ImageRef[] } : {}) });
         if (ev === "resumed") items.push({ kind: "event", at: l.at, text: "resumed", tone: "info" });
+        // Carried on from a terminal session (#311): said before its first turn.
+        const from = obj(m.from);
+        if (ev === "started" && str(from.sessionId)) items.push({ kind: "event", at: l.at, text: adoptedText(from as unknown as AdoptedFrom), tone: "info" });
       } else if (ev === "message-sent") {
         const s = sent.get(str(m.messageId));
         const c = obj(m.comment);
@@ -621,6 +625,8 @@ export function restoreFocus(saved: SavedFocus | null, active: unknown, body: un
 /** The fields of the host's AgentView the screen reads (server/agents/host.ts). */
 export interface HostAgent {
   id: string;
+  /** The terminal session it was carried on from (#311). */
+  from?: AdoptedFrom;
   status: string;
   cwd: string;
   prompt: string;

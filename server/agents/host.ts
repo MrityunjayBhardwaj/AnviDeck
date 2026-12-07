@@ -14,6 +14,8 @@ import { AgentRegistry, agentFolders, LIVE_STATUSES, ownerProcessAlive, Registry
 import { explainStartFailure, loginOnlyEnv, resolveClaude, type AgentEnv, type ClaudeBinary } from "./login";
 import { messagesIn, parseMessageRequest, renderForAgent, type SentMessage } from "../../shared/agent-messages";
 import { checkImages, imageBlocks, ImageStore, type CheckedImage } from "./images";
+import { AdoptRefusal, liveSession, planAdopt, type AdoptDeps } from "./adopt";
+import type { AdoptPlan } from "../../shared/agent-adopt";
 import { checkAnswers, parsePermissionAnswer, PLAN_TOOL, QUESTION_TOOL, readQuestions, type PendingPermission } from "../../shared/permission-requests";
 import { elsewhereText, type RunsElsewhere } from "../../shared/agent-elsewhere";
 import { checkMode, checkModeChange, DEFAULT_MODE, FULL_ACCESS_CONFIRM, fullAccessGithubChanged, isAgentMode, MODE_CAP_ENV, modeCapFrom, modeInfo, rank, type AgentMode, type ModeCap } from "../../shared/agent-modes";
@@ -275,6 +277,8 @@ export interface HostDeps {
    * turn, kept in AnviDeck's own folder. Off (null) unless given; the real app gives one.
    */
   checkpoints?: CheckpointStore | null;
+  /** Finding a terminal session and whether it runs now (#311). Default: ~/.claude/projects and ~/.claude/sessions. */
+  adopt?: AdoptDeps;
   /** EXIT_GRACE_MS, MESSAGE_WAIT_MS, HANDOFF_WAIT_MS (tests shorten them). */
   exitGraceMs?: number;
   messageWaitMs?: number;
@@ -356,6 +360,7 @@ export class AgentHost {
   readonly checkpoints: CheckpointStore | null;
   /** Images sent to agents (#308), in AnviDeck's own folder beside the registry. */
   readonly images: ImageStore;
+  private readonly adoptDeps: AdoptDeps;
   /** Agents an Undo is putting back right now (#248), with what: no resume or start in their folder until it is done. */
   private readonly holds = new Map<string, { cwd: string; what: string }>();
   /** Agents this host does not run, as last pushed to the pages, and how far their transcript was read (#223). */
@@ -369,6 +374,7 @@ export class AgentHost {
   constructor(deps: HostDeps & { query: QueryFn }) {
     this.registry = deps.registry ?? new AgentRegistry();
     this.images = new ImageStore(this.registry.dir);
+    this.adoptDeps = deps.adopt ?? {};
     this.queryFn = deps.query;
     this.resolve = deps.resolveClaude ?? (() => resolveClaude());
     this.envFn = deps.env ?? (() => loginOnlyEnv());
@@ -966,6 +972,10 @@ export class AgentHost {
     const opts = this.checkRunOptions({ ...kept, ...Object.fromEntries(Object.entries(chosen).filter(([, v]) => v !== undefined)) }, found.cwd, found.requestedModel);
     this.refuseHeld(id, [found.cwd, ...(opts.extraDirs ?? [])]);
     if (!found.sessionId) throw new HostError(409, "agent never reached Claude Code, so there is no session to resume; start a new one");
+    // Two processes never run one session (#311): not one a terminal is running (`claude --resume`
+    // on this agent's session, or the terminal session this agent was carried on from). The old
+    // process of this agent, still exiting, is AnviDeck's own and is ended for the resume below.
+    if (!exiting) this.refuseLiveInTerminal(found.sessionId, "resume it");
     // Images alone are a prompt of their own (#308); with neither, the session is told to go on.
     const typed = typeof promptIn === "string" ? promptIn.trim() : "";
     const images = this.takeImages(choices.images, typed);
@@ -1442,7 +1452,7 @@ export class AgentHost {
     return { ...a, running: true, pendingPermissions, ...(live.interrupted ? { interrupted: live.interrupted } : {}), ...(live.interrupting ? { interrupting: live.interrupting } : {}), ...tasks, ...hold };
   }
 
-  private launch(rec: AgentRecord, prompt: string, claude: ClaudeBinary, resumeId: string | undefined, github: GithubAccess, images: CheckedImage[] = []): void {
+  private launch(rec: AgentRecord, prompt: string, claude: ClaudeBinary, resumeId: string | undefined, github: GithubAccess, images: CheckedImage[] = [], fork = false): void {
     const login = this.envFn();
     const stripped = login.stripped;
     const { env, removed } = withGithubAccess(login.env, github, this.ghConfigDir(rec.id));
@@ -1481,7 +1491,9 @@ export class AgentHost {
     rec.githubAccess = github;
     rec.githubRemoved = removed;
     this.record(rec.id, "host", {
-      event: resumeId ? "resumed" : "started",
+      // An agent carried on from a terminal session starts here, naming that session (#311).
+      event: resumeId && !(rec.from && rec.runs === 1) ? "resumed" : "started",
+      ...(rec.from && rec.runs === 1 ? { from: rec.from } : {}),
       prompt,
       ...(images.length ? { images: images.map((i) => i.ref) } : {}),
       mode,
@@ -1502,6 +1514,8 @@ export class AgentHost {
       env,
       abortController: abort,
       resume: resumeId,
+      // Fork here (#311): a new session from the terminal session's transcript; that one is left as it was.
+      ...(fork ? { forkSession: true } : {}),
       // Always said, never left to the folder's settings, so the agent runs in the mode shown (#249).
       permissionMode: mode,
       // Only what was asked for (#305): absent, Claude Code uses its own default.
@@ -2324,6 +2338,89 @@ export class AgentHost {
       }
       return true;
     }
+  }
+
+  /** The AnviDeck agent whose Claude Code session this is, if any, on any server (#311). */
+  private agentOfSession(sid: string): string | undefined {
+    let all: AgentRecord[];
+    try {
+      all = this.registry.load();
+    } catch (e) {
+      throw new HostError(503, `the agent registry could not be read, so whether this session is an agent's is not known: ${(e as Error).message}`);
+    }
+    return all.find((a) => a.sessionId === sid)?.id;
+  }
+
+  /** 409 while a terminal runs `sid`; 503 when that cannot be known (#311). */
+  private refuseLiveInTerminal(sid: string, doing: string): void {
+    const live = liveSession(sid, this.adoptDeps.liveSessions);
+    if (live && "unknown" in live) throw new HostError(503, `${live.unknown}, so whether a terminal runs this session is not known; did not ${doing}`);
+    if (live) throw new HostError(409, `its session is running in a terminal now (pid ${live.pid}, ${live.status}); two processes must never run one session, so AnviDeck did not ${doing}. End it there first`, { live });
+  }
+
+  /** What Resume here and Fork here would do with a terminal session (#311). Reads only. */
+  adoptPlan(sessionId: unknown): AdoptPlan {
+    try {
+      return planAdopt(sessionId, (sid) => this.agentOfSession(sid), this.adoptDeps);
+    } catch (e) {
+      if (e instanceof AdoptRefusal) throw new HostError(e.status, e.message);
+      throw e;
+    }
+  }
+
+  /**
+   * Carry on a terminal session as an AnviDeck agent (#311): `how` "resume" continues it (refused
+   * while a terminal runs it), "fork" starts a new session from it. In the session's own folder, in
+   * the mode chosen here (capped as on a start), with a message (else "Continue.") and images.
+   */
+  adopt(req: { sessionId: unknown; how: unknown; prompt?: unknown; mode?: unknown; confirm?: unknown; githubAccess?: unknown; model?: unknown; effort?: unknown; extraDirs?: unknown; images?: unknown }): AgentView {
+    if (req.how !== "resume" && req.how !== "fork") throw new HostError(400, 'how must be "resume" or "fork"');
+    const how = req.how;
+    // Asked again now, not trusted from the plan the page showed: the terminal may have started it since.
+    const plan = this.adoptPlan(req.sessionId);
+    const verdict = plan[how];
+    if (!verdict.ok) throw new HostError(plan.live && "unknown" in plan.live && how === "resume" ? 503 : 409, `${how === "resume" ? "Resume here" : "Fork here"} was refused: ${verdict.why}`, { plan });
+    const cwd = plan.cwd;
+    const typed = typeof req.prompt === "string" ? req.prompt.trim() : "";
+    const images = this.takeImages(req.images, typed);
+    const prompt = typed || (images.length ? "" : "Continue.");
+    const mode = this.checkStartMode(req.mode, req.confirm, req.githubAccess);
+    const run = this.checkRunOptions(req, cwd);
+    this.refuseHeld(null, [cwd, ...(run.extraDirs ?? [])]);
+    const github = this.requireGithubAccess();
+    const claude = this.requireClaude();
+    const now = new Date().toISOString();
+    const rec: AgentRecord = {
+      id: `a${Date.now().toString(36)}${randomUUID().slice(0, 6)}`,
+      owner: this.owner,
+      cwd,
+      prompt,
+      mode,
+      from: { sessionId: plan.sessionId, how, transcript: plan.transcript, at: now },
+      // Resumed, it is that session from the start (so it can be resumed again even if Claude Code
+      // never says so); forked, Claude Code names the new session at init.
+      ...(how === "resume" ? { sessionId: plan.sessionId } : {}),
+      ...(run.model ? { requestedModel: run.model } : {}),
+      ...(run.effort ? { effort: run.effort } : {}),
+      ...(run.extraDirs ? { extraDirs: run.extraDirs } : {}),
+      status: "starting",
+      createdAt: now,
+      updatedAt: now,
+      runs: 0,
+      messageCount: 0,
+    };
+    this.keepImages(rec.id, images);
+    this.claim("started", (agents) => {
+      // Under the lock: another server may have carried the same session on a moment ago.
+      const dup = how === "resume" ? agents.find((a) => a.sessionId === plan.sessionId) : undefined;
+      if (dup) throw new HostError(409, `Resume here was refused: AnviDeck agent ${dup.id} already runs this session`);
+      this.checkCap(agents);
+      return { agents: [...agents, { ...rec }], out: undefined };
+    });
+    this.agents.set(rec.id, rec);
+    this.seq.set(rec.id, 0);
+    this.launch(rec, prompt, claude, plan.sessionId, github, images, how === "fork");
+    return this.view(rec);
   }
 
   /**

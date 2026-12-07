@@ -1,5 +1,6 @@
 import type { Compaction, ContextReading, PlanUsage, TurnTokens } from "../../shared/agent-usage";
 import type { McpReading } from "../../shared/agent-tasks";
+import type { AdoptedFrom } from "../../shared/agent-adopt";
 import type { AgentMode } from "../../shared/agent-modes";
 import type { GithubAccess } from "../../shared/github-access";
 import type { Effort } from "../../shared/agent-run-options";
@@ -118,6 +119,8 @@ export interface AgentRecord {
   owner?: AgentOwner;
   /** Claude Code's session id, from the agent's init message. Needed to resume. */
   sessionId?: string;
+  /** The terminal session it was carried on from (#311): resumed (its turns go on in that session) or forked. */
+  from?: AdoptedFrom;
   cwd: string;
   /** The prompt that started it (first line kept short in lists). */
   prompt: string;
