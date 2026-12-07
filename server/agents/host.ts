@@ -13,6 +13,7 @@ import type {
 import { AgentRegistry, agentFolders, LIVE_STATUSES, ownerProcessAlive, RegistryLockedError, type AgentOwner, type AgentRecord, type AgentStatus, type TranscriptLine } from "./registry";
 import { explainStartFailure, loginOnlyEnv, resolveClaude, type AgentEnv, type ClaudeBinary } from "./login";
 import { messagesIn, parseMessageRequest, renderForAgent, type SentMessage } from "../../shared/agent-messages";
+import { checkImages, imageBlocks, ImageStore, type CheckedImage } from "./images";
 import { checkAnswers, parsePermissionAnswer, PLAN_TOOL, QUESTION_TOOL, readQuestions, type PendingPermission } from "../../shared/permission-requests";
 import { elsewhereText, type RunsElsewhere } from "../../shared/agent-elsewhere";
 import { checkMode, checkModeChange, DEFAULT_MODE, FULL_ACCESS_CONFIRM, fullAccessGithubChanged, isAgentMode, MODE_CAP_ENV, modeCapFrom, modeInfo, rank, type AgentMode, type ModeCap } from "../../shared/agent-modes";
@@ -88,11 +89,11 @@ export class MessageQueue implements AsyncIterable<SDKUserMessage> {
   }
 
   /** `uuid` lets Claude Code report the message's delivery by name (see deliveryIn). */
-  push(text: string, uuid?: UUID): boolean {
+  push(content: string | Exclude<SDKUserMessage["message"]["content"], string>, uuid?: UUID): boolean {
     if (this.ended) return false;
     const msg: SDKUserMessage = {
       type: "user",
-      message: { role: "user", content: text },
+      message: { role: "user", content },
       parent_tool_use_id: null,
       ...(uuid ? { uuid } : {}),
     };
@@ -353,6 +354,8 @@ export class AgentHost {
   private readonly handoffWaitMs: number;
   /** Checkpoints per turn (#248), or null when this host takes none. */
   readonly checkpoints: CheckpointStore | null;
+  /** Images sent to agents (#308), in AnviDeck's own folder beside the registry. */
+  readonly images: ImageStore;
   /** Agents an Undo is putting back right now (#248), with what: no resume or start in their folder until it is done. */
   private readonly holds = new Map<string, { cwd: string; what: string }>();
   /** Agents this host does not run, as last pushed to the pages, and how far their transcript was read (#223). */
@@ -365,6 +368,7 @@ export class AgentHost {
 
   constructor(deps: HostDeps & { query: QueryFn }) {
     this.registry = deps.registry ?? new AgentRegistry();
+    this.images = new ImageStore(this.registry.dir);
     this.queryFn = deps.query;
     this.resolve = deps.resolveClaude ?? (() => resolveClaude());
     this.envFn = deps.env ?? (() => loginOnlyEnv());
@@ -891,7 +895,7 @@ export class AgentHost {
   }
 
   /** Start an agent in `cwd` with `prompt`. Refused, not queued, when the cap is reached. */
-  start(req: { cwd: unknown; prompt: unknown; issue?: unknown; mode?: unknown; confirm?: unknown; githubAccess?: unknown; model?: unknown; effort?: unknown; extraDirs?: unknown }): AgentView {
+  start(req: { cwd: unknown; prompt: unknown; issue?: unknown; mode?: unknown; confirm?: unknown; githubAccess?: unknown; model?: unknown; effort?: unknown; extraDirs?: unknown; images?: unknown }): AgentView {
     const cwd = typeof req.cwd === "string" ? req.cwd.trim() : "";
     const prompt = typeof req.prompt === "string" ? req.prompt.trim() : "";
     if (!cwd || !isAbsolute(cwd)) throw new HostError(400, "folder must be an absolute path");
@@ -903,6 +907,7 @@ export class AgentHost {
     }
     if (!isDir) throw new HostError(400, `folder ${cwd} does not exist or is not a folder`);
     if (!prompt) throw new HostError(400, "prompt is empty");
+    const images = this.takeImages(req.images, prompt);
     let issue: number | undefined;
     if (req.issue !== undefined && req.issue !== null && req.issue !== "") {
       issue = Number(req.issue);
@@ -930,6 +935,8 @@ export class AgentHost {
       runs: 0,
       messageCount: 0,
     };
+    // Its images are kept before it is claimed: one that cannot be kept leaves no agent behind (#308).
+    this.keepImages(rec.id, images);
     // Written under the registry's lock, after counting every server's running agents against the
     // cap, so two servers cannot both pass it (#225).
     this.claim("started", (agents) => {
@@ -938,12 +945,12 @@ export class AgentHost {
     });
     this.agents.set(rec.id, rec);
     this.seq.set(rec.id, 0);
-    this.launch(rec, prompt, claude, undefined, github);
+    this.launch(rec, prompt, claude, undefined, github, images);
     return this.view(rec);
   }
 
   /** Resume a finished, failed or stopped agent's session with a new prompt. */
-  resume(id: string, promptIn: unknown, choices: { model?: unknown; effort?: unknown; extraDirs?: unknown } = {}): AgentView {
+  resume(id: string, promptIn: unknown, choices: { model?: unknown; effort?: unknown; extraDirs?: unknown; images?: unknown } = {}): AgentView {
     const found = this.find(id);
     if (!found) throw new HostError(404, `no agent ${id}`);
     // A finished agent whose process is still exiting can be resumed: that process is ended and
@@ -955,16 +962,22 @@ export class AgentHost {
     this.refuseElsewhere(found, "resume it");
     // A resume keeps the model, effort and extra folders it had, unless the body chooses again (#305).
     const kept = { model: found.requestedModel, effort: found.effort, extraDirs: found.extraDirs };
-    const opts = this.checkRunOptions({ ...kept, ...Object.fromEntries(Object.entries(choices).filter(([, v]) => v !== undefined)) }, found.cwd, found.requestedModel);
+    const chosen = { model: choices.model, effort: choices.effort, extraDirs: choices.extraDirs };
+    const opts = this.checkRunOptions({ ...kept, ...Object.fromEntries(Object.entries(chosen).filter(([, v]) => v !== undefined)) }, found.cwd, found.requestedModel);
     this.refuseHeld(id, [found.cwd, ...(opts.extraDirs ?? [])]);
     if (!found.sessionId) throw new HostError(409, "agent never reached Claude Code, so there is no session to resume; start a new one");
-    const prompt = typeof promptIn === "string" && promptIn.trim() ? promptIn.trim() : "Continue.";
+    // Images alone are a prompt of their own (#308); with neither, the session is told to go on.
+    const typed = typeof promptIn === "string" ? promptIn.trim() : "";
+    const images = this.takeImages(choices.images, typed);
+    const prompt = typed || (images.length ? "" : "Continue.");
     // A resume keeps the mode it was started in, and is refused if the cap has been lowered since.
     // Its Full access was confirmed when it started, for the GitHub access it started with (#270).
     this.checkStartMode(found.mode ?? DEFAULT_MODE, FULL_ACCESS_CONFIRM, found.githubAccess, "resume");
     // A resume gets the setting as it is now, not as it was when the agent started.
     const github = this.requireGithubAccess();
     const claude = this.requireClaude();
+    // Its images are kept before it is claimed, as on a start (#308).
+    this.keepImages(id, images);
     // Claim it under the lock: if another server resumed it a moment ago, it now runs there. The
     // cap counts every server's running agents, read under the same lock (#225).
     const rec = this.claim("resumed", (agents) => {
@@ -986,7 +999,7 @@ export class AgentHost {
     run.messageCount = Math.max(run.messageCount, lines.length ? lines[lines.length - 1].seq : 0);
     this.seq.set(id, Math.max(run.messageCount, this.seq.get(id) ?? 0));
     if (!exiting) {
-      this.launch(run, prompt, claude, run.sessionId, github);
+      this.launch(run, prompt, claude, run.sessionId, github, images);
       return this.view(run);
     }
     // Two Claude Code processes never run one session at once: the old one is ended, and the
@@ -1006,7 +1019,7 @@ export class AgentHost {
     exiting.timers.add(timer);
     exiting.handoff = () => {
       clearTimeout(timer);
-      this.launch(final, prompt, claude, final.sessionId, github);
+      this.launch(final, prompt, claude, final.sessionId, github, images);
     };
     this.cutOff(id, exiting, "resumed while its Claude Code was still exiting after its result; AnviDeck ended it so the resume can start");
     this.changed(final);
@@ -1081,8 +1094,12 @@ export class AgentHost {
     const live = this.live.get(id);
     const rec = live ? this.agents.get(id) : this.find(id);
     if (!rec) throw new HostError(404, `no agent ${id}`);
-    const req = parseMessageRequest(body);
+    // A message may be images alone (#308); a line comment carries none.
+    const hasImages = Array.isArray(body.images) && body.images.length > 0;
+    if (hasImages && body.comment !== undefined) throw new HostError(400, "a line comment carries no images; send them in a message");
+    const req = hasImages && body.comment === undefined && (typeof body.text !== "string" || !body.text.trim()) ? ({ kind: "text", text: "" } as const) : parseMessageRequest(body);
     if ("error" in req) throw new HostError(400, req.error);
+    const images = this.takeImages(body.images, req.kind === "text" ? req.text : "");
     if (!live) this.refuseElsewhere(rec, "the message was not sent; send it", { resumable: false });
     if (!live || live.ending || !live.input.open) {
       // A live-looking agent whose server is gone reads as stopped (see view).
@@ -1103,13 +1120,15 @@ export class AgentHost {
     const said = req.kind === "text" ? req.text : req.comment.text;
     const comment = req.kind === "comment" ? { file: req.comment.file, line: req.comment.line, lineText: req.comment.lineText } : undefined;
     // Recorded before it is pushed: a fake (or very fast) Claude Code may report it at once.
-    const line = this.record(id, "host", { event: "message-sent", messageId, said, comment, text });
+    this.keepImages(id, images);
+    const refs = images.length ? { images: images.map((i) => i.ref) } : {};
+    const line = this.record(id, "host", { event: "message-sent", messageId, said, comment, text, ...refs });
     live.undelivered.add(messageId);
-    live.input.push(text, messageId);
+    live.input.push(userContent(text, images), messageId);
     // Sent after the result, while the run waits: it gets the whole wait from now (#124).
     if (live.turnOver) this.waitForMessages(rec, live);
     this.changed(rec);
-    return { agent: this.view(rec), message: { messageId, said, comment, text, sentAt: line.at, state: "queued" } };
+    return { agent: this.view(rec), message: { messageId, said, comment, text, ...refs, sentAt: line.at, state: "queued" } };
   }
 
   /**
@@ -1423,12 +1442,12 @@ export class AgentHost {
     return { ...a, running: true, pendingPermissions, ...(live.interrupted ? { interrupted: live.interrupted } : {}), ...(live.interrupting ? { interrupting: live.interrupting } : {}), ...tasks, ...hold };
   }
 
-  private launch(rec: AgentRecord, prompt: string, claude: ClaudeBinary, resumeId: string | undefined, github: GithubAccess): void {
+  private launch(rec: AgentRecord, prompt: string, claude: ClaudeBinary, resumeId: string | undefined, github: GithubAccess, images: CheckedImage[] = []): void {
     const login = this.envFn();
     const stripped = login.stripped;
     const { env, removed } = withGithubAccess(login.env, github, this.ghConfigDir(rec.id));
     const input = new MessageQueue();
-    input.push(prompt);
+    input.push(userContent(prompt, images));
     const abort = new AbortController();
     const live: Live = {
       input,
@@ -1464,6 +1483,7 @@ export class AgentHost {
     this.record(rec.id, "host", {
       event: resumeId ? "resumed" : "started",
       prompt,
+      ...(images.length ? { images: images.map((i) => i.ref) } : {}),
       mode,
       ...(rec.requestedModel ? { model: rec.requestedModel } : {}),
       ...(rec.effort ? { effort: rec.effort } : {}),
@@ -2306,6 +2326,27 @@ export class AgentHost {
     }
   }
 
+  /**
+   * A request's images (#308), checked (shared/agent-images.ts): 400 with why, never sent in part.
+   * A slash command goes to Claude Code as a command only when it is the message's whole text, so
+   * one with images is refused rather than sent as plain words.
+   */
+  private takeImages(raw: unknown, text: string): CheckedImage[] {
+    const images = checkImages(raw);
+    if ("error" in images) throw new HostError(400, `the images were not sent: ${images.error}`);
+    if (images.length && text.startsWith("/")) throw new HostError(400, "a slash command carries no images: send the command alone, then the images in a message");
+    return images;
+  }
+
+  /** Keep a request's images in AnviDeck's folder before they are sent; 503 if they cannot be kept. */
+  private keepImages(id: string, images: CheckedImage[]): void {
+    try {
+      this.images.save(id, images);
+    } catch (e) {
+      throw new HostError(503, `the images could not be kept in AnviDeck's folder (${(e as Error).message}), so nothing was sent`);
+    }
+  }
+
   private record(id: string, from: "sdk" | "host", message: unknown): TranscriptLine {
     const seq = (this.seq.get(id) ?? 0) + 1;
     this.seq.set(id, seq);
@@ -2320,6 +2361,12 @@ export class AgentHost {
     this.emitFn({ type: "agent-message", data: { id, line } });
     return line;
   }
+}
+
+/** A user message's content: its images first, as the vision docs advise, then its text (#308). */
+function userContent(text: string, images: CheckedImage[]): string | Exclude<SDKUserMessage["message"]["content"], string> {
+  if (!images.length) return text;
+  return [...imageBlocks(images), ...(text ? [{ type: "text" as const, text }] : [])];
 }
 
 /** The background tasks still running in a run, ambient ones left out (#312). */

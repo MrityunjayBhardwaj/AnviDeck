@@ -19,6 +19,7 @@ import { compactText, contextText, matchCommands, planText, turnText, type Agent
 import { holdText, mcpServerText, mcpText, shownTasks, taskText } from "../../shared/agent-tasks";
 import { modeLine } from "../../shared/agent-modes";
 import { inDesktop, write, WriteError } from "../write";
+import { createImageTray, imageThumbs, type ImageTray } from "./image-attach";
 import { type NotifyKind, type NotifyRead } from "../../shared/notifications";
 import type { PushAnswer, PushPlanAnswer } from "../../shared/push-pr-types";
 import { agentRequests, keepCardsOf } from "./PermissionRequests";
@@ -106,6 +107,8 @@ const S = {
   terminals: new Map<string, Load<ReplaySessionsResponse>>(),
   /** Message boxes by agent id: built once, so what you type survives every repaint. */
   composers: new Map<string, HTMLElement>(),
+  /** Each message box's images (#308), kept with the box across redraws. */
+  trays: new Map<string, ImageTray>(),
   /** Open tool-call bodies, by tool id, kept open across repaints. */
   open: new Set<string>(),
   refetch: new Map<string, ReturnType<typeof setTimeout>>(),
@@ -828,8 +831,17 @@ function controls(a: HostAgent, out: HTMLElement): HTMLElement {
         out.textContent = `Resume refused: ${o.why}`;
         return;
       }
-      void act("Resume", `/api/agents/${encodeURIComponent(a.id)}/resume`, { prompt: ta?.value ?? "", ...o.body }).then(() => {
-        if (ta && out.classList.contains("aw-ok")) ta.value = "";
+      const tray = S.trays.get(a.id);
+      if (tray?.busy()) {
+        out.className = "aw-composer-out aw-note";
+        out.textContent = "Still reading an image; resume once its thumbnail shows.";
+        return;
+      }
+      void act("Resume", `/api/agents/${encodeURIComponent(a.id)}/resume`, { prompt: ta?.value ?? "", ...o.body, ...tray?.body() }).then(() => {
+        if (out.classList.contains("aw-ok")) {
+          if (ta) ta.value = "";
+          tray?.clear();
+        }
       });
     };
     box.append(p.element, " ", resume);
@@ -931,6 +943,10 @@ function composer(a: HostAgent): HTMLElement {
   cmds.dataset.commands = a.id;
   box = el("div", "", el("div", "aw-composer", ta, send), cmds, out);
   box.dataset.composer = a.id;
+  // Images (#308): pasted into the box, dropped on it, or attached; sent before the text.
+  const tray = createImageTray(box, ta);
+  box.insertBefore(tray.element, cmds);
+  S.trays.set(a.id, tray);
   // Typing "/" lists the session's commands (#309); choosing one puts it in the box, sent unchanged.
   let was = false;
   ta.addEventListener("input", () => {
@@ -940,11 +956,17 @@ function composer(a: HostAgent): HTMLElement {
     showCommands(a.id, ta, cmds);
   });
   send.onclick = async () => {
+    if (tray.busy()) {
+      out.className = "aw-composer-out aw-note";
+      out.textContent = "Still reading an image; send once its thumbnail shows.";
+      return;
+    }
     out.className = "aw-composer-out aw-note";
     out.textContent = "sending…";
     try {
-      await write("POST", `/api/agents/${encodeURIComponent(a.id)}/message`, { text: ta.value });
+      await write("POST", `/api/agents/${encodeURIComponent(a.id)}/message`, { text: ta.value, ...tray.body() });
       ta.value = "";
+      tray.clear();
       out.className = "aw-composer-out aw-ok";
       out.textContent = "Queued. It arrives on the agent's next turn; its delivery shows in the log.";
     } catch (e) {
@@ -954,8 +976,9 @@ function composer(a: HostAgent): HTMLElement {
         const b = el("button", "aw-btn sm", "Resume with this message");
         b.onclick = async () => {
           try {
-            await write("POST", `/api/agents/${encodeURIComponent(a.id)}/resume`, { prompt: ta.value });
+            await write("POST", `/api/agents/${encodeURIComponent(a.id)}/resume`, { prompt: ta.value, ...tray.body() });
             ta.value = "";
+            tray.clear();
             out.className = "aw-composer-out aw-ok";
             out.textContent = "Resumed with your message.";
           } catch (e2) {
@@ -1066,7 +1089,7 @@ function hostCard(a: HostAgent, compact: boolean): HTMLElement {
   else if (lines.state === "error") card.append(el("div", "aw-err", `Could not read its transcript: ${lines.error}`));
   else if (tl) {
     if (!compact && tl.hooksUnread && a.sessionId && session?.state === "ok") card.append(hooksWindowNote(a.sessionId, session.data, tl.hooksUnread));
-    card.append(log(tl, compact ? 6 : undefined, a.cwd));
+    card.append(log(tl, compact ? 6 : undefined, a.cwd, a.id));
   }
   card.append(composer(a), out);
   if (!compact && session?.state === "error") card.append(el("div", "aw-note aw-err", `Claude Code's transcript for hook context could not be read: ${session.error}`));
@@ -1487,21 +1510,23 @@ const STATE_ICON: Record<ToolCall["state"], [string, string, string]> = {
   interrupted: ["■", "aw-warn", "cut short by your interrupt"],
 };
 
-function log(tl: Timeline, last: number | undefined, cwd: string | undefined): HTMLElement {
+/** `agent`: a host agent's id, whose sent images the log can show (#308). */
+function log(tl: Timeline, last: number | undefined, cwd: string | undefined, agent?: string): HTMLElement {
   const box = el("div", "aw-log");
   const items = last ? tl.items.slice(-last) : tl.items;
   if (last && tl.items.length > last) box.append(el("div", "aw-event", `${tl.items.length - last} earlier steps · open the tab to see all`));
   if (!items.length) box.append(el("div", "aw-event", "nothing in its transcript yet"));
-  for (const it of items) box.append(item(it, cwd));
+  for (const it of items) box.append(item(it, cwd, agent));
   requestAnimationFrame(() => (box.scrollTop = box.scrollHeight));
   return box;
 }
 
-function item(it: Item, cwd: string | undefined): HTMLElement {
+function item(it: Item, cwd: string | undefined, agent?: string): HTMLElement {
   if (it.kind === "you") {
     const m = el("div", "aw-msg you", el("div", "aw-who", "You", it.comment ? ` · on ${it.comment}` : "", " · ", stamp(it.at),
       it.state ? el("span", it.state === "delivered" ? "aw-ok" : it.state === "queued" ? "aw-warn" : "aw-err", ` · ${it.state === "not-delivered" ? `not delivered${it.reason ? `: ${it.reason}` : ""}` : it.state}`) : ""), it.text);
     if (it.messageId) m.dataset.message = it.messageId;
+    if (it.images?.length) m.append(agent ? imageThumbs(agent, it.images) : el("div", "aw-note", `${it.images.length} image${it.images.length === 1 ? "" : "s"} sent`));
     return m;
   }
   if (it.kind === "agent") return el("div", "aw-msg", el("div", "aw-who", "Agent · ", stamp(it.at)), it.text);

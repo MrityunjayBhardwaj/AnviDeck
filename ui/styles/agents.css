@@ -134,3 +134,12 @@
 .aw-task.ended { opacity: 0.7; }
 .aw-mcp-row.failed, .aw-mcp-row.needs-auth { border-left-color: var(--yellow); }
 .aw-mcp-ok summary { cursor: pointer; }
+
+/* Images sent to an agent (#308): thumbnails before sending and in its log. */
+.aw-img-tray { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
+.aw-imgs { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.aw-img { position: relative; max-width: 180px; font-size: 11px; }
+.aw-img-pic { position: relative; display: inline-block; }
+.aw-img img { display: block; max-width: 180px; max-height: 120px; border: 1px solid var(--sh-line); border-radius: 6px; background: var(--bg-0); }
+.aw-img-x { position: absolute; top: 2px; right: 2px; background: var(--bg-0); color: var(--sh-ink); border: 1px solid var(--sh-line); border-radius: 4px; cursor: pointer; padding: 0 5px; }
+.aw-img-note { font-size: 12px; }
