@@ -5,6 +5,7 @@ import { knownProjects, type KnownProject } from "../readers/repo";
 // AnviDeck's project list lives with the readers (#85); re-exported for the agent host.
 export { knownProjects, type KnownProject };
 import { HostError, type AgentHost, type AgentView } from "./host";
+import { checkImages } from "./images";
 import { buildIssuePrompt } from "./issue-prompt";
 import { moveToInProgress, type BoardResult } from "./board";
 import {
@@ -224,6 +225,9 @@ export class FromIssue {
     const mode = this.host.checkStartMode(body.mode, body.confirm, body.githubAccess);
     // The model, effort and extra folders too (#305): a refused choice leaves no worktree either.
     this.host.checkRunOptions(body);
+    // Its images too (#308): one the host would refuse leaves no worktree.
+    const images = checkImages(body.images);
+    if ("error" in images) throw refuse(400, "images", `the images were not sent: ${images.error}`);
     // The host would refuse anyway; asking first means nothing is made for an agent that cannot run.
     this.host.precheckCap();
     const p = await this.plan(body);
@@ -231,13 +235,13 @@ export class FromIssue {
     if (this.inFlight.has(key)) throw refuse(409, "worktree-exists", `issue #${p.issue.number} is being started right now`);
     this.inFlight.add(key);
     try {
-      return await this.make(p, note, mode, body.confirm, body.githubAccess, { model: body.model, effort: body.effort, extraDirs: body.extraDirs });
+      return await this.make(p, note, mode, body.confirm, body.githubAccess, { model: body.model, effort: body.effort, extraDirs: body.extraDirs, images: body.images });
     } finally {
       this.inFlight.delete(key);
     }
   }
 
-  private async make(p: Plan, note: string | undefined, mode: AgentMode, confirm: unknown, githubAccess: unknown, run: { model?: unknown; effort?: unknown; extraDirs?: unknown } = {}): Promise<Started> {
+  private async make(p: Plan, note: string | undefined, mode: AgentMode, confirm: unknown, githubAccess: unknown, run: { model?: unknown; effort?: unknown; extraDirs?: unknown; images?: unknown } = {}): Promise<Started> {
     const add = await this.run("git", ["-C", p.main, "worktree", "add", "-b", p.branch, p.worktree, p.baseSha]);
     if (add.code !== 0) {
       throw refuse(409, "worktree-exists", `git could not make the worktree: ${(add.stderr || add.stdout).trim().slice(0, 300)}`);

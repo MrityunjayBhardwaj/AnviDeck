@@ -133,6 +133,27 @@ test("the mode chosen reaches the agent started from an issue (#249)", async () 
   s.h.stopAll("test over");
 });
 
+// Images for the agent's first turn (#308): a PNG written by PIL (tests/fixtures/images).
+const PNG = { mediaType: "image/png", data: readFileSync(join(import.meta.dir, "fixtures", "images", "a-37x23.png")).toString("base64"), name: "page.png" };
+
+test("an image the host would refuse is refused before anything is made (#308)", async () => {
+  const s = await setup();
+  const e = await refusal(s.fi.start({ project: "widget", issue: "7", images: [{ ...PNG, mediaType: "image/jpeg" }] }));
+  expect(e.status).toBe(400);
+  expect(e.detail?.refusal).toBe("images");
+  expect(e.message).toContain("page.png says it is image/jpeg but its bytes are image/png");
+  expect(s.calls).toEqual([]);
+  expect(s.started).toHaveLength(0);
+});
+
+test("the images reach the agent started from an issue, recorded by reference (#308)", async () => {
+  const s = await setup();
+  const r = await s.fi.start({ project: "widget", issue: "7", images: [PNG] });
+  const started = s.h.transcript(r.agent.id).lines.find((l) => (l.message as { event?: string }).event === "started")!.message as { images?: { name?: string; width: number }[] };
+  expect(started.images?.map((i) => [i.name, i.width])).toEqual([["page.png", 37]]);
+  s.h.stopAll("test over");
+});
+
 test("Full access confirmed for another Agent GitHub access is refused before anything is made (#270)", async () => {
   const s = await setup({ modeCap: "bypassPermissions" });
   const e = await refusal(s.fi.start({ project: "widget", issue: "7", mode: "bypassPermissions", confirm: FULL_ACCESS_CONFIRM, githubAccess: "none" }));

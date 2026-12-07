@@ -10,6 +10,8 @@
  * The transcript is therefore the record of every message and what became of it.
  */
 
+import type { ImageRef } from "./agent-images";
+
 /** A comment on one line of the agent's diff. `lineText` is the line as the owner saw it. */
 export interface LineComment {
   file: string;
@@ -27,8 +29,10 @@ export interface SentMessage {
   /** What the owner wrote: the message, or the comment's own words. */
   said: string;
   comment?: Omit<LineComment, "text">;
-  /** Exactly what the agent receives. */
+  /** Exactly what the agent receives (its images go before it, #308). */
   text: string;
+  /** The images sent with it (#308): references to AnviDeck's own copies, never their bytes. */
+  images?: ImageRef[];
   sentAt: string;
   state: DeliveryState;
   /** How delivery was seen ("started": Claude Code began a turn with it; "result": the turn's result named it). */
@@ -88,6 +92,7 @@ export function messagesIn(lines: { at: string; from: string; message: unknown }
         said: String(m.said ?? ""),
         comment: m.comment as SentMessage["comment"],
         text: String(m.text ?? ""),
+        ...(Array.isArray(m.images) && m.images.length ? { images: m.images as ImageRef[] } : {}),
         sentAt: l.at,
         state: "queued",
       });

@@ -7,6 +7,7 @@
 import { write, WriteError } from "../write";
 import { createModePicker } from "./mode-picker";
 import { createRunOptionsPicker } from "./run-options";
+import { createImageTray } from "../components/image-attach";
 
 export interface StartAgentDeps {
   projects: () => string[];
@@ -46,15 +47,19 @@ export function createStartAgent(deps: StartAgentDeps): { open: (project: string
   const out = el("div", { id: "sa-out", class: "sh-sa-out", "aria-live": "polite" });
   const mode = createModePicker("sa");
   const run = createRunOptionsPicker("sa");
+  const noteRow = el("div", { class: "sh-sa-row" }, note);
   const box = el("div", { class: "sh-sa", role: "dialog", "aria-modal": "true", "aria-label": "Start an agent on an issue" },
     el("div", { class: "sh-sa-h" }, "Start an agent on an issue"),
     el("div", { class: "sh-sa-row" }, el("label", {}, "Project ", project), el("label", {}, "Issue #", issue)),
-    el("div", { class: "sh-sa-row" }, note),
+    noteRow,
     mode.element,
     run.element,
     el("div", { class: "sh-sa-row sh-dim" }, "Makes the issue's own worktree and branch, links the project's .anvi and ref into it, and starts the agent there with the issue and your workflow. Agents never merge."),
     el("div", { class: "sh-sa-row" }, check, start, close),
     out);
+  // Images for the agent's first turn (#308): pasted into the note, dropped on it, or attached.
+  const tray = createImageTray(noteRow, note);
+  noteRow.after(tray.element);
   const bg = el("div", { class: "sh-palette-bg sh-sa-bg" }, box);
   document.body.appendChild(bg);
 
@@ -96,10 +101,11 @@ export function createStartAgent(deps: StartAgentDeps): { open: (project: string
     if (!m.ok) return say("sh-sa-err", `Not started: ${m.why}`);
     const o = run.body();
     if (!o.ok) return say("sh-sa-err", `Not started: ${o.why}`);
+    if (tray.busy()) return say("sh-dim", "Still reading an image; start once its thumbnail shows.");
     start.disabled = true;
     say("sh-dim", "Making the worktree and starting the agent…");
     try {
-      const r = await write<Started>("POST", "/api/agents/from-issue", { project: q.project, issue: q.issue, note: note.value || undefined, ...m.body, ...o.body });
+      const r = await write<Started>("POST", "/api/agents/from-issue", { project: q.project, issue: q.issue, note: note.value || undefined, ...m.body, ...o.body, ...tray.body() });
       const links = r.links.map((l) =>
         el("div", { class: "sh-sa-link", "data-kind": l.kind, "data-state": l.state, "data-resolves": String(l.resolves) },
           el("span", { class: l.resolves ? "sh-sa-ok" : "sh-sa-err" }, l.resolves ? "resolves" : "does not resolve"),

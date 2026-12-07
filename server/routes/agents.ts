@@ -24,6 +24,17 @@ import { GITHUB_ACCESS, githubAccessInfo, isGithubAccess, unavailable } from "..
 export { sameOriginWrites };
 
 /** The /api/agents routes over one host. Exported as a factory so tests drive a fake query(). */
+/** The action log's line for a request's images (#308): how many and how large, never their bytes. */
+function imageAudit(d: Record<string, string>, b: Record<string, unknown>): void {
+  if (!Array.isArray(b.images) || !b.images.length) return;
+  const sizes = b.images.map((i) => {
+    const o = (i ?? {}) as Record<string, unknown>;
+    const kb = typeof o.data === "string" ? ((o.data.length * 3) / 4 / 1000).toFixed(1) : "?";
+    return `${String(o.mediaType ?? "?").replace("image/", "")} ${kb} kB`;
+  });
+  d.images = `${b.images.length}: ${sizes.join(", ")}`;
+}
+
 export function agentRoutes(
   host: AgentHost,
   login: () => Promise<LoginStatus>,
@@ -129,13 +140,14 @@ export function agentRoutes(
     if (typeof b.model === "string" && b.model) d.model = b.model;
     if (typeof b.effort === "string" && b.effort) d.effort = b.effort;
     if (Array.isArray(b.extraDirs) && b.extraDirs.length) d.extraDirs = b.extraDirs.map(String).join(", ");
+    imageAudit(d, b);
     if (Object.keys(d).length) (c.set as (k: string, v: unknown) => void)(AUDIT_KEY, d);
   };
 
   r.post("/", async (c) => {
     const b = await body(c);
     runAudit(c, b);
-    return c.json(host.start({ cwd: b.cwd, prompt: b.prompt, issue: b.issue, mode: b.mode, confirm: b.confirm, githubAccess: b.githubAccess, model: b.model, effort: b.effort, extraDirs: b.extraDirs }), 201);
+    return c.json(host.start({ cwd: b.cwd, prompt: b.prompt, issue: b.issue, mode: b.mode, confirm: b.confirm, githubAccess: b.githubAccess, model: b.model, effort: b.effort, extraDirs: b.extraDirs, images: b.images }), 201);
   });
   // Read models (#305): Claude Code started in { cwd } without a prompt says which models this
   // login offers; kept for the dialogs. A write (it starts Claude Code): only from the desktop app.
@@ -156,13 +168,29 @@ export function agentRoutes(
   r.post("/:id/resume", async (c) => {
     const b = await body(c);
     runAudit(c, b);
-    return c.json(host.resume(c.req.param("id"), b.prompt, { model: b.model, effort: b.effort, extraDirs: b.extraDirs }));
+    return c.json(host.resume(c.req.param("id"), b.prompt, { model: b.model, effort: b.effort, extraDirs: b.extraDirs, images: b.images }));
   });
   // Talk to a running agent (#79): { text } or { comment: { file, line, lineText, text } }.
   // 202: queued, its delivery follows in the transcript. 409 { resumable }: not running.
   r.post("/:id/message", async (c) => {
     const b = await body(c);
+    const d: Record<string, string> = {};
+    imageAudit(d, b);
+    // A body with images is too large for the log's preview: its text goes in the detail, cut short.
+    if (d.images && typeof b.text === "string") d.text = b.text.length > 80 ? `${b.text.slice(0, 80)}… (${b.text.length} chars)` : b.text;
+    if (Object.keys(d).length) (c.set as (k: string, v: unknown) => void)(AUDIT_KEY, d);
     return c.json(host.message(c.req.param("id"), b), 202);
+  });
+  // An image the agent was sent (#308), from AnviDeck's own folder: for its thumbnail in the log.
+  r.get("/:id/images/:imageId", (c) => {
+    let img: ReturnType<typeof host.images.read> = null;
+    try {
+      img = host.images.read(c.req.param("id"), c.req.param("imageId"));
+    } catch {
+      img = null;
+    }
+    if (!img) return c.json({ error: "no such image for this agent" }, 404);
+    return new Response(Buffer.from(img.bytes), { headers: { "content-type": img.mediaType, "x-content-type-options": "nosniff", "cache-control": "private, max-age=31536000, immutable" } });
   });
   // Answer a parked permission request (#77): { decision: "allow" } or { decision: "deny", message? }.
   // 200 with the agent; 409 when the request is no longer waiting (answered, or withdrawn).

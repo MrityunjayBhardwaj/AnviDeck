@@ -16,6 +16,7 @@
  *                 file and time, else counted as not placed.
  * Nothing is dropped silently: whatever could not be placed is counted in `unplaced`.
  */
+import type { ImageRef } from "../../shared/agent-images";
 import type { Compaction, ContextReading, PlanUsage, TurnTokens } from "../../shared/agent-usage";
 import type { AgentTask, McpReading, TaskHold } from "../../shared/agent-tasks";
 import { modeLine } from "../../shared/agent-modes";
@@ -101,7 +102,7 @@ export interface ToolCall {
 }
 
 export type Item =
-  | { kind: "you"; at: string | null; text: string; messageId?: string; state?: DeliveryState; reason?: string; comment?: string }
+  | { kind: "you"; at: string | null; text: string; messageId?: string; state?: DeliveryState; reason?: string; comment?: string; images?: ImageRef[] }
   | { kind: "agent"; at: string | null; text: string }
   | ToolCall
   | { kind: "event"; at: string | null; text: string; tone: "info" | "ok" | "bad" | "warn" };
@@ -344,7 +345,7 @@ export function buildTimeline(input: TimelineInput): Timeline {
         continue;
       }
       if (ev === "started" || ev === "resumed") {
-        items.push({ kind: "you", at: l.at, text: str(m.prompt) });
+        items.push({ kind: "you", at: l.at, text: str(m.prompt), ...(Array.isArray(m.images) && m.images.length ? { images: m.images as ImageRef[] } : {}) });
         if (ev === "resumed") items.push({ kind: "event", at: l.at, text: "resumed", tone: "info" });
       } else if (ev === "message-sent") {
         const s = sent.get(str(m.messageId));
@@ -352,6 +353,7 @@ export function buildTimeline(input: TimelineInput): Timeline {
         items.push({
           kind: "you", at: l.at, text: str(m.said), messageId: str(m.messageId), state: s?.state ?? "queued", reason: s?.reason,
           comment: str(c.file) ? `${str(c.file)}:${c.line}` : undefined,
+          ...(s?.images ? { images: s.images } : {}),
         });
       } else if (ev === "permission-asked") {
         // The call's own id when the host recorded it (#267), and then only that call: a known id
