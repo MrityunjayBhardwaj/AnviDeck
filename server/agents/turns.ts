@@ -150,6 +150,7 @@ export class AgentTurns {
       kept,
       prefix: folderGone ? null : gitPrefix(a.cwd),
       diskBytes: kept ? store.diskUse(id) : 0,
+      images: (({ count, bytes }) => ({ count, bytes }))(this.host.images.usage(id)),
     };
   }
 
@@ -208,19 +209,24 @@ export class AgentTurns {
     }
   }
 
-  /** Remove this agent's snapshots by hand. Refused while anything works in its folder; the record is kept. */
-  async clear(id: string): Promise<{ agentId: string; cleared: true }> {
+  /**
+   * Remove this agent's snapshots and the images sent to it (#325) by hand. Refused while anything
+   * works in its folder; the record is kept and says what went.
+   */
+  async clear(id: string): Promise<{ agentId: string; cleared: true; images: number }> {
     const a = this.host.get(id);
     const store = this.store();
     if (a.running || a.runsElsewhere || LIVE_STATUSES.has(a.status)) throw new HostError(409, `not cleared: the agent is ${a.status}; its next checkpoint would need them`, { refusal: "busy" });
-    if (!store.kept(id)) throw new HostError(409, "this agent has no snapshots on this machine", { refusal: "none" });
-    this.host.hold(id, a.cwd, "its checkpoints are being cleared");
+    if (!store.kept(id) && !this.host.images.usage(id).count) throw new HostError(409, "this agent has no snapshots or images on this machine", { refusal: "none" });
+    this.host.hold(id, a.cwd, "its checkpoints and images are being cleared");
+    let images = 0;
     try {
-      await store.clear(id, "cleared by you");
+      images = this.host.images.clear(id, "cleared by you").count;
+      await store.clear(id, "cleared by you", images);
     } finally {
       this.host.release(id);
     }
-    return { agentId: id, cleared: true };
+    return { agentId: id, cleared: true, images };
   }
 }
 

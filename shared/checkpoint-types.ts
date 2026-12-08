@@ -81,6 +81,10 @@ export interface ClearedEntry {
   kind: "cleared";
   at: string;
   reason: string;
+  /** Snapshots were removed by this clear (absent on lines written before #325: they were). */
+  snapshots?: boolean;
+  /** How many images sent to the agent were removed with it (#325); absent when none were. */
+  images?: number;
 }
 
 export type TurnRecordLine = CheckpointEntry | CheckpointFailedEntry | ClearedEntry;
@@ -102,6 +106,8 @@ export interface CheckpointsAnswer {
   kept: boolean;
   /** The disk its snapshots use on this machine, in bytes (0 when none is kept), #276. */
   diskBytes: number;
+  /** The images sent to it that AnviDeck keeps on this machine, and their disk (#325). */
+  images: { count: number; bytes: number };
   /**
    * The agent's folder inside its git checkout, as `git rev-parse --show-prefix` says ("" at the
    * checkout's top, else "sub/dir/"). Each change's path is relative to the agent's folder; this
@@ -137,4 +143,33 @@ export interface UndoAnswer {
   after: number;
   to: number;
   changeCount: number;
+}
+
+const imagesWord = (n: number) => `${n} image${n === 1 ? "" : "s"}`;
+
+/** What a clear line in the record says (#325): what went, and why. */
+export function clearedText(r: ClearedEntry): string {
+  const snaps = r.snapshots !== false;
+  const what = snaps && r.images ? `snapshots and ${imagesWord(r.images)} sent to it cleared` : snaps ? "snapshots cleared" : `${imagesWord(r.images ?? 0)} sent to it cleared`;
+  return `${what}: ${r.reason}.${snaps ? " Earlier checkpoints cannot be undone to; what they changed is still listed." : ""}`;
+}
+
+/** Clear's label and what it removes, or null when there is nothing to clear (#325). */
+export function clearOffer(d: Pick<CheckpointsAnswer, "kept" | "folderGone" | "images">): { label: string; armed: string; title: string } | null {
+  const n = d.images.count;
+  if (!d.kept && !n) return null;
+  const what = d.kept && n ? `its snapshots and ${imagesWord(n)}` : d.kept ? "its snapshots" : `its ${imagesWord(n)}`;
+  return {
+    label: `Clear ${what}${d.folderGone ? " (folder gone)" : ""}`,
+    armed: d.kept ? "Press again: no turn can be undone after this" : "Press again: the log will show these images as removed",
+    title: `Removes ${what} from this machine; the list of what each turn changed is kept${n ? ", and the log shows the images as removed" : ""}`,
+  };
+}
+
+/** Where the card says snapshots and images are kept, and the disk they use. */
+export function keptText(d: Pick<CheckpointsAnswer, "kept" | "diskBytes" | "images">): string {
+  const snaps = `Snapshots stay on this machine (AnviDeck's checkpoints folder, never backed up)${d.kept ? `, and use ${sizeText(d.diskBytes)} of disk` : ""}`;
+  const n = d.images.count;
+  const imgs = n ? `; ${n === 1 ? "the image" : `the ${n} images`} sent to it ${n === 1 ? "is" : "are"} kept in AnviDeck's images folder (never backed up) and use${n === 1 ? "s" : ""} ${sizeText(d.images.bytes)}` : "";
+  return `${snaps}${imgs}; the list above is backed up with the action log.`;
 }

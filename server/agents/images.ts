@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   extOf,
@@ -109,5 +109,67 @@ export class ImageStore {
     } catch {
       return null;
     }
+  }
+
+  /** The images kept for this agent on this machine and the disk they use (#325). */
+  usage(agent: string): { count: number; bytes: number; ids: string[] } {
+    let names: string[];
+    try {
+      names = readdirSync(this.folder(agent));
+    } catch {
+      return { count: 0, bytes: 0, ids: [] };
+    }
+    const ids: string[] = [];
+    let bytes = 0;
+    for (const n of names) {
+      if (!IMAGE_ID_RE.test(n)) continue;
+      try {
+        bytes += lstatSync(join(this.folder(agent), n)).size;
+        ids.push(n);
+      } catch {
+        /* gone meanwhile */
+      }
+    }
+    return { count: ids.length, bytes, ids };
+  }
+
+  /** The tombstone a clear leaves beside the agent's folder, so a reference reads as removed. */
+  private tombstone(agent: string): string {
+    return `${this.folder(agent)}.cleared`;
+  }
+
+  /**
+   * Remove this agent's images (#325): its folder goes; a line in a small note beside it says
+   * which, when and why, so the log can say an image was removed rather than that it could not be
+   * read. The note is written before anything is removed.
+   */
+  clear(agent: string, reason: string): { count: number; bytes: number } {
+    const was = this.usage(agent);
+    const dir = this.folder(agent);
+    if (!existsSync(dir)) return { count: 0, bytes: 0 };
+    this.ensureIgnored();
+    appendFileSync(this.tombstone(agent), `${JSON.stringify({ at: new Date().toISOString(), reason, ids: was.ids })}\n`);
+    rmSync(dir, { recursive: true, force: true });
+    return { count: was.count, bytes: was.bytes };
+  }
+
+  /** When and why this image of the agent's was cleared, or null if it never was. */
+  cleared(agent: string, id: string): { at: string; reason: string } | null {
+    let text: string;
+    try {
+      text = readFileSync(this.tombstone(agent), "utf8");
+    } catch {
+      return null;
+    }
+    let hit: { at: string; reason: string } | null = null;
+    for (const line of text.split("\n")) {
+      try {
+        const o = JSON.parse(line) as { at?: unknown; reason?: unknown; ids?: unknown };
+        if (typeof o.at === "string" && typeof o.reason === "string" && Array.isArray(o.ids) && o.ids.includes(id)) hit = { at: o.at, reason: o.reason };
+      } catch {
+        /* a blank or cut line */
+      }
+    }
+    return hit;
   }
 }

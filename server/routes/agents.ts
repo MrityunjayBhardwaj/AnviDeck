@@ -199,8 +199,20 @@ export function agentRoutes(
     } catch {
       img = null;
     }
-    if (!img) return c.json({ error: "no such image for this agent" }, 404);
-    return new Response(Buffer.from(img.bytes), { headers: { "content-type": img.mediaType, "x-content-type-options": "nosniff", "cache-control": "private, max-age=31536000, immutable" } });
+    if (!img) {
+      // Cleared by hand or with its folder (#325): the log says removed, not unreadable.
+      let gone: ReturnType<typeof host.images.cleared> = null;
+      try {
+        gone = host.images.cleared(c.req.param("id"), c.req.param("imageId"));
+      } catch {
+        gone = null;
+      }
+      if (gone) return c.json({ error: `removed ${gone.at}: ${gone.reason}`, removed: gone }, 410);
+      return c.json({ error: "no such image for this agent" }, 404);
+    }
+    // Never kept by the browser (#325): a cleared image must not live on in its cache, and a
+    // screenshot can show a secret. The page reads each once and keeps it while it is open.
+    return new Response(Buffer.from(img.bytes), { headers: { "content-type": img.mediaType, "x-content-type-options": "nosniff", "cache-control": "no-store" } });
   });
   // Answer a parked permission request (#77): { decision: "allow" } or { decision: "deny", message? }.
   // 200 with the agent; 409 when the request is no longer waiting (answered, or withdrawn).

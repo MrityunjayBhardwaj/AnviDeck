@@ -19,7 +19,7 @@ import { compactText, contextText, matchCommands, planText, turnText, type Agent
 import { holdText, mcpServerText, mcpText, shownTasks, taskText } from "../../shared/agent-tasks";
 import { modeLine } from "../../shared/agent-modes";
 import { inDesktop, write, WriteError } from "../write";
-import { createImageTray, imageThumbs, type ImageTray } from "./image-attach";
+import { createImageTray, forgetImages, imageThumbs, type ImageTray } from "./image-attach";
 import { adoptPanel } from "./AdoptPanel";
 import { adoptedText } from "../../shared/agent-adopt";
 import { type NotifyKind, type NotifyRead } from "../../shared/notifications";
@@ -37,7 +37,7 @@ import type { AgentSessionResponse } from "../../shared/agents-screen-types";
 import type { ReplaySessionsResponse } from "../../shared/replay-types";
 import type { AskingAgent } from "../../shared/permission-requests";
 import type { CheckpointEntry, CheckpointsAnswer, FileChange, TurnRecordLine, UndoAnswer, UndoPlan } from "../../shared/checkpoint-types";
-import { sizeText } from "../../shared/checkpoint-types";
+import { clearedText, clearOffer, keptText } from "../../shared/checkpoint-types";
 import {
   agentLabel,
   agentTabs,
@@ -1317,7 +1317,7 @@ function undoLabel(r: CheckpointEntry, latest: boolean): string {
 
 /** What one checkpoint says: when it was taken and what changed since the one before. */
 function turnRow(a: HostAgent, r: TurnRecordLine, undoable: Set<number>, canUndo: boolean, latest: number): HTMLElement {
-  if (r.kind === "cleared") return el("div", "aw-turn aw-note", `${hhmm(r.at)} · snapshots cleared: ${r.reason}. Earlier checkpoints cannot be undone to; what they changed is still listed.`);
+  if (r.kind === "cleared") return el("div", "aw-turn aw-note", `${hhmm(r.at)} · ${clearedText(r)}`);
   if (r.kind === "checkpoint-failed") return el("div", "aw-turn aw-err", `${hhmm(r.at)} · no checkpoint (${WHEN[r.when]}, run ${r.run}): ${r.reason}`);
   const row = el("div", "aw-turn");
   row.dataset.checkpoint = String(r.n);
@@ -1447,21 +1447,23 @@ function turnsCard(a: HostAgent): HTMLElement {
   } else if (want && !d.records.some((r) => r.kind === "checkpoint" && r.n === want)) {
     c.append(el("div", "aw-err", `Checkpoint #${want} is not in this agent's record.`));
   }
-  if (d.kept) {
-    const clear = el("button", "aw-btn sm", d.folderGone ? "Clear its snapshots (folder gone)" : "Clear its snapshots");
+  const offer = clearOffer(d);
+  if (offer) {
+    const clear = el("button", "aw-btn sm", offer.label);
     clear.dataset.act = "checkpoints-clear";
-    clear.title = "Removes the snapshots on this machine; the list of what each turn changed is kept";
+    clear.title = offer.title;
     const out = el("span", "aw-note");
     clear.onclick = async () => {
       if (clear.dataset.armed !== "1") {
         clear.dataset.armed = "1";
-        clear.textContent = "Press again: no turn can be undone after this";
+        clear.textContent = offer.armed;
         return;
       }
       clear.disabled = true;
       try {
         await write("POST", `/api/agents/${encodeURIComponent(a.id)}/checkpoints/clear`);
         S.undo.delete(a.id);
+        forgetImages(a.id);
         loadTurns(a.id, S.turns.get(a.id)?.key ?? "");
       } catch (e) {
         out.className = "aw-err";
@@ -1471,7 +1473,7 @@ function turnsCard(a: HostAgent): HTMLElement {
     };
     c.append(el("div", "", clear, out));
   }
-  c.append(el("div", "aw-note", `Snapshots stay on this machine (AnviDeck's checkpoints folder, never backed up)${d.kept ? `, and use ${sizeText(d.diskBytes)} of disk` : ""}; the list above is backed up with the action log.`));
+  c.append(el("div", "aw-note", keptText(d)));
   return c;
 }
 
