@@ -771,7 +771,7 @@ describe("what Clear offers and what the record says (#325)", () => {
   test("the button names what it removes, and is not offered with nothing to remove", () => {
     expect(clearOffer({ kept: true, folderGone: false, images: { count: 0, bytes: 0 } })?.label).toBe("Clear its snapshots");
     expect(clearOffer({ kept: true, folderGone: true, images: { count: 2, bytes: 9 } })?.label).toBe("Clear its snapshots and 2 images (folder gone)");
-    expect(clearOffer({ kept: false, folderGone: false, images: { count: 1, bytes: 9 } })).toMatchObject({ label: "Clear its 1 image", armed: expect.stringContaining("removed") });
+    expect(clearOffer({ kept: false, folderGone: false, images: { count: 1, bytes: 9 } })).toMatchObject({ label: "Clear its 1 image", armed: expect.stringContaining("removed"), title: expect.stringContaining("Claude Code's own transcript") });
     expect(clearOffer({ kept: false, folderGone: false, images: { count: 0, bytes: 0 } })).toBeNull();
   });
 
@@ -783,7 +783,7 @@ describe("what Clear offers and what the record says (#325)", () => {
 
   test("the card says the disk images use only when some are kept", () => {
     expect(keptText({ kept: true, diskBytes: 2_000_000, images: { count: 0, bytes: 0 } })).not.toContain("image");
-    expect(keptText({ kept: false, diskBytes: 0, images: { count: 2, bytes: 3_000_000 } })).toContain("the 2 images sent to it are kept in AnviDeck's images folder (never backed up) and use 3 MB");
-    expect(keptText({ kept: false, diskBytes: 0, images: { count: 1, bytes: 900 } })).toContain("the image sent to it is kept in AnviDeck's images folder (never backed up) and uses 1 KB");
+    expect(keptText({ kept: false, diskBytes: 0, images: { count: 2, bytes: 3_000_000 } })).toContain("The 2 images sent to it are kept in AnviDeck's images folder (never backed up) and use 3 MB.");
+    expect(keptText({ kept: false, diskBytes: 0, images: { count: 1, bytes: 900 } })).toContain("The image sent to it is kept in AnviDeck's images folder (never backed up) and uses 1 KB. Claude Code's own transcript");
   });
 });

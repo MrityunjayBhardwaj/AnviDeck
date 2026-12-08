@@ -162,14 +162,17 @@ export function clearOffer(d: Pick<CheckpointsAnswer, "kept" | "folderGone" | "i
   return {
     label: `Clear ${what}${d.folderGone ? " (folder gone)" : ""}`,
     armed: d.kept ? "Press again: no turn can be undone after this" : "Press again: the log will show these images as removed",
-    title: `Removes ${what} from this machine; the list of what each turn changed is kept${n ? ", and the log shows the images as removed" : ""}`,
+    title: `Removes ${what} from AnviDeck's folder; the list of what each turn changed is kept${n ? `, and the log shows the images as removed. ${CC_KEEPS}` : ""}`,
   };
 }
+
+/** Claude Code keeps every message it was sent, images included, in the session's own transcript. */
+const CC_KEEPS = "Claude Code's own transcript of the session, under ~/.claude/projects, keeps its copy of each image, and Clear does not touch it.";
 
 /** Where the card says snapshots and images are kept, and the disk they use. */
 export function keptText(d: Pick<CheckpointsAnswer, "kept" | "diskBytes" | "images">): string {
   const snaps = `Snapshots stay on this machine (AnviDeck's checkpoints folder, never backed up)${d.kept ? `, and use ${sizeText(d.diskBytes)} of disk` : ""}`;
   const n = d.images.count;
-  const imgs = n ? `; ${n === 1 ? "the image" : `the ${n} images`} sent to it ${n === 1 ? "is" : "are"} kept in AnviDeck's images folder (never backed up) and use${n === 1 ? "s" : ""} ${sizeText(d.images.bytes)}` : "";
-  return `${snaps}${imgs}; the list above is backed up with the action log.`;
+  const imgs = n ? ` ${n === 1 ? "The image" : `The ${n} images`} sent to it ${n === 1 ? "is" : "are"} kept in AnviDeck's images folder (never backed up) and use${n === 1 ? "s" : ""} ${sizeText(d.images.bytes)}. ${CC_KEEPS}` : "";
+  return `${snaps}; the list above is backed up with the action log.${imgs}`;
 }
