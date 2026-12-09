@@ -27,6 +27,9 @@ import {
   type HostLoad,
   type TLine,
   type ToolCall,
+  ARM_MS,
+  isArmed,
+  pressTwice,
 } from "../ui/components/agents-model";
 import { readAgentSession, trimRecord } from "../server/readers/agent-session";
 import { agentsScreenRoutes } from "../server/routes/agents-screen";
@@ -679,5 +682,35 @@ describe("the list's state in the Agents screen's messages (#299, #297)", () => 
     expect(mayBeStale({ running: true })).toBe(false);
     expect(mayBeStale({ running: false })).toBe(true);
     expect(mayBeStale({ running: false, runsElsewhere: { pid: 1 } })).toBe(true);
+  });
+});
+
+describe("Clear's two presses survive a redraw (#329)", () => {
+  const L = "Clear its snapshots and 1 image";
+  test("first press arms, second sends, and a redraw between them keeps it armed", () => {
+    const a = pressTwice(undefined, L, 1000);
+    expect(a.act).toBe("arm");
+    // A redraw reads only the kept state: it still draws the armed button.
+    expect(isArmed(a.next, L, 1300)).toBe(true);
+    const b = pressTwice(a.next, L, 1300);
+    expect(b.act).toBe("send");
+    expect(b.next.busy).toBe(true);
+    expect(isArmed(b.next, L, 1300)).toBe(false);
+  });
+  test("presses while the write is out do nothing", () => {
+    const b = pressTwice(pressTwice(undefined, L, 0).next, L, 10);
+    expect(pressTwice(b.next, L, 20).act).toBe("wait");
+  });
+  test("the second press counts only for the same offer, and only within the window", () => {
+    const a = pressTwice(undefined, L, 0).next;
+    expect(pressTwice(a, "Clear its snapshots and 2 images", 100).act).toBe("arm");
+    expect(pressTwice(a, L, ARM_MS).act).toBe("send");
+    expect(pressTwice(a, L, ARM_MS + 1).act).toBe("arm");
+    expect(isArmed(a, L, ARM_MS + 1)).toBe(false);
+  });
+  test("after a refused clear, one press only arms again", () => {
+    const refused = { label: L, said: "Clear refused: x" };
+    expect(isArmed(refused, L, 5)).toBe(false);
+    expect(pressTwice(refused, L, 5).act).toBe("arm");
   });
 });
