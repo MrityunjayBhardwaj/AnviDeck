@@ -17,6 +17,10 @@ import { AgentTurns } from "../server/agents/turns";
 import { sessionEdits } from "../server/readers/session-edits";
 import { encodeCwd } from "../server/readers/replay";
 import type { CheckpointEntry } from "../shared/checkpoint-types";
+import { clearedText, clearOffer, keptText } from "../shared/checkpoint-types";
+import { checkImages } from "../server/agents/images";
+import { agentRoutes } from "../server/routes/agents";
+import { Hono } from "hono";
 
 const dirs: string[] = [];
 const scratch = () => {
@@ -516,6 +520,61 @@ describe("Undo through the routes' side (AgentTurns)", () => {
     await expect(turns.plan(id, "1")).rejects.toMatchObject({ status: 404 });
   });
 
+  // Images sent to an agent go with the same Clear and with its folder (#325).
+  const png = () => {
+    const r = checkImages([{ mediaType: "image/png", data: readFileSync(join(import.meta.dir, "fixtures", "images", "a-37x23.png")).toString("base64") }]);
+    if ("error" in r) throw new Error(r.error);
+    return r;
+  };
+  const gif = () => {
+    const r = checkImages([{ mediaType: "image/gif", data: readFileSync(join(import.meta.dir, "fixtures", "images", "a-37x23.gif")).toString("base64") }]);
+    if ("error" in r) throw new Error(r.error);
+    return r;
+  };
+
+  test("Clear removes the images sent to the agent too: its folder goes, the record counts them, and the image reads as removed", async () => {
+    const { host, turns, id, store, dir } = await finished();
+    const imgs = [...png(), ...gif()];
+    host.images.save(id, imgs);
+    const bytes = imgs.reduce((n, i) => n + i.bytes.length, 0);
+    expect(turns.list(id).images).toEqual({ count: 2, bytes });
+    const app = new Hono().route("/api/agents", agentRoutes(host, async () => ({ state: "ok" }) as never));
+    const get = (imgId: string) => app.request(`http://127.0.0.1:4000/api/agents/${id}/images/${imgId}`, { headers: { host: "127.0.0.1:4000" } });
+    expect((await get(imgs[0]!.ref.id)).status).toBe(200);
+    expect(await turns.clear(id)).toEqual({ agentId: id, cleared: true, images: 2 });
+    expect(existsSync(join(dir, "images", id))).toBe(false);
+    expect(turns.list(id)).toMatchObject({ kept: false, images: { count: 0, bytes: 0 } });
+    expect(store.read(id).records.at(-1)).toMatchObject({ kind: "cleared", reason: "cleared by you", snapshots: true, images: 2 });
+    const r = await get(imgs[0]!.ref.id);
+    expect(r.status).toBe(410);
+    expect(await r.json()).toMatchObject({ removed: { reason: "cleared by you" } });
+    // An image this agent was never sent is still not found, not "removed".
+    expect((await get(`${"0".repeat(32)}.png`)).status).toBe(404);
+    expect((await app.request(`http://127.0.0.1:4000/api/agents/other/images/${imgs[0]!.ref.id}`, { headers: { host: "127.0.0.1:4000" } })).status).toBe(404);
+  });
+
+  test("Clear with images but no snapshots clears the images; with neither it is refused", async () => {
+    const { host, turns, id, store } = await finished();
+    await turns.clear(id);
+    host.images.save(id, png());
+    expect(turns.list(id)).toMatchObject({ kept: false, images: { count: 1 } });
+    expect((await turns.clear(id)).images).toBe(1);
+    expect(store.read(id).records.at(-1)).toMatchObject({ kind: "cleared", snapshots: false, images: 1 });
+    await expect(turns.clear(id)).rejects.toMatchObject({ status: 409, message: expect.stringContaining("no snapshots or images") });
+  });
+
+  test("images of an agent whose folder is gone are cleared when the host starts, even with no snapshots kept", async () => {
+    const { host, turns, id, p, dir, store } = await finished();
+    await turns.clear(id);
+    host.images.save(id, png());
+    rmSync(p, { recursive: true, force: true });
+    const next = hostWith(async function* () {}, { dir });
+    await until(() => next.host.images.usage(id).count === 0);
+    expect(existsSync(join(dir, "images", id))).toBe(false);
+    await until(() => store.read(id).records.at(-1)?.kind === "cleared" && (store.read(id).records.at(-1) as { images?: number }).images === 1);
+    expect(next.host.images.cleared(id, png()[0]!.ref.id)?.reason).toContain("no longer exists");
+  });
+
   test("snapshots of an agent whose folder is gone are cleared when the host starts", async () => {
     const { id, p, dir, store } = await finished();
     expect(store.kept(id)).toBe(true);
@@ -705,5 +764,26 @@ describe("limits on a snapshot (#276)", () => {
     expect(used).toBeGreaterThan(60_000);
     await store.clear("ag1", "test");
     expect(store.diskUse("ag1")).toBe(0);
+  });
+});
+
+describe("what Clear offers and what the record says (#325)", () => {
+  test("the button names what it removes, and is not offered with nothing to remove", () => {
+    expect(clearOffer({ kept: true, folderGone: false, images: { count: 0, bytes: 0 } })?.label).toBe("Clear its snapshots");
+    expect(clearOffer({ kept: true, folderGone: true, images: { count: 2, bytes: 9 } })?.label).toBe("Clear its snapshots and 2 images (folder gone)");
+    expect(clearOffer({ kept: false, folderGone: false, images: { count: 1, bytes: 9 } })).toMatchObject({ label: "Clear its 1 image", armed: expect.stringContaining("removed"), title: expect.stringContaining("Claude Code's own transcript") });
+    expect(clearOffer({ kept: false, folderGone: false, images: { count: 0, bytes: 0 } })).toBeNull();
+  });
+
+  test("a clear line says what went; one written before images were cleared reads as before", () => {
+    expect(clearedText({ kind: "cleared", at: "t", reason: "cleared by you" })).toBe("snapshots cleared: cleared by you. Earlier checkpoints cannot be undone to; what they changed is still listed.");
+    expect(clearedText({ kind: "cleared", at: "t", reason: "r", snapshots: true, images: 3 })).toStartWith("snapshots and 3 images sent to it cleared: r.");
+    expect(clearedText({ kind: "cleared", at: "t", reason: "r", snapshots: false, images: 1 })).toBe("1 image sent to it cleared: r.");
+  });
+
+  test("the card says the disk images use only when some are kept", () => {
+    expect(keptText({ kept: true, diskBytes: 2_000_000, images: { count: 0, bytes: 0 } })).not.toContain("image");
+    expect(keptText({ kept: false, diskBytes: 0, images: { count: 2, bytes: 3_000_000 } })).toContain("The 2 images sent to it are kept in AnviDeck's images folder (never backed up) and use 3 MB.");
+    expect(keptText({ kept: false, diskBytes: 0, images: { count: 1, bytes: 900 } })).toContain("The image sent to it is kept in AnviDeck's images folder (never backed up) and uses 1 KB. Claude Code's own transcript");
   });
 });

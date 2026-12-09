@@ -411,8 +411,9 @@ export class AgentHost {
   }
 
   /**
-   * Snapshots go with the agent's folder (#248): an agent whose folder no longer exists (its
-   * worktree was removed) has its snapshots cleared, and the record says why. Its record is kept.
+   * Snapshots go with the agent's folder (#248), and so do the images sent to it (#325): an agent
+   * whose folder no longer exists (its worktree was removed) has both cleared, and the record says
+   * why. Its record is kept.
    */
   private clearGoneFolders(): void {
     const store = this.checkpoints;
@@ -424,8 +425,16 @@ export class AgentHost {
       return;
     }
     for (const a of agents) {
-      if (LIVE_STATUSES.has(a.status) || !store.kept(a.id) || existsSync(a.cwd)) continue;
-      void store.clear(a.id, `the agent's folder ${a.cwd} no longer exists (its worktree was removed)`).catch((e) =>
+      if (LIVE_STATUSES.has(a.status) || existsSync(a.cwd)) continue;
+      if (!store.kept(a.id) && !this.images.usage(a.id).count) continue;
+      const why = `the agent's folder ${a.cwd} no longer exists (its worktree was removed)`;
+      let images = 0;
+      try {
+        images = this.images.clear(a.id, why).count;
+      } catch (e) {
+        console.error(`[images] ${a.id}: could not clear: ${(e as Error).message}`);
+      }
+      void store.clear(a.id, why, images).catch((e) =>
         console.error(`[checkpoints] ${a.id}: could not clear: ${(e as Error).message}`),
       );
     }

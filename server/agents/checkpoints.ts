@@ -491,11 +491,15 @@ export class CheckpointStore {
     });
   }
 
-  /** Remove an agent's snapshots and say so in the record. The record itself is kept. */
-  clear(id: string, reason: string): Promise<ClearedEntry> {
+  /**
+   * Remove an agent's snapshots and say so in the record. The record itself is kept. `images` is
+   * how many of the images sent to it were removed alongside (#325), for the record to say.
+   */
+  clear(id: string, reason: string, images = 0): Promise<ClearedEntry> {
     return this.serial(id, async () => {
+      const snapshots = this.kept(id);
       rmSync(this.repoOf(id), { recursive: true, force: true });
-      const line: ClearedEntry = { kind: "cleared", at: new Date().toISOString(), reason };
+      const line: ClearedEntry = { kind: "cleared", at: new Date().toISOString(), reason, snapshots, ...(images ? { images } : {}) };
       this.append(id, line);
       return line;
     });

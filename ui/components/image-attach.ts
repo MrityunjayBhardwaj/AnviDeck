@@ -194,11 +194,33 @@ export function createImageTray(box: HTMLElement, input: HTMLTextAreaElement | H
 /** The log's copies, by agent and image: read once per page, kept as data: URLs. */
 const shown = new Map<string, Promise<string>>();
 
+/** An image AnviDeck removed on purpose (#325): the log says so, not that it could not be read. */
+class ImageRemoved extends Error {}
+
+/**
+ * After an agent's images are cleared (#325): drop the page's copies and ask again for each
+ * thumbnail on the page, so the log says "removed" at once rather than after a reload.
+ */
+export function forgetImages(agent: string): void {
+  for (const k of [...shown.keys()]) if (k.startsWith(`${agent}/`)) shown.delete(k);
+  for (const t of document.querySelectorAll<HTMLElement>(".aw-img[data-thumb-of]")) {
+    const f = thumbs.get(t);
+    if (f && t.dataset.thumbOf === agent) f();
+  }
+}
+
+/** Each thumbnail on the page and how to load it again. */
+const thumbs = new WeakMap<HTMLElement, () => void>();
+
 function imageUrl(agent: string, id: string): Promise<string> {
   const key = `${agent}/${id}`;
   let p = shown.get(key);
   if (!p) {
     p = fetch(`/api/agents/${encodeURIComponent(agent)}/images/${encodeURIComponent(id)}`).then(async (r) => {
+      if (r.status === 410) {
+        const b = (await r.json().catch(() => ({}))) as { removed?: { at?: string; reason?: string } };
+        throw new ImageRemoved(b.removed?.reason ? `${b.removed.reason}${b.removed.at ? `, ${b.removed.at.slice(0, 16).replace("T", " ")} UTC` : ""}` : "cleared");
+      }
       if (!r.ok) throw new Error(`status ${r.status}`);
       const type = r.headers.get("content-type") ?? "image/png";
       return `data:${type};base64,${toBase64(new Uint8Array(await r.arrayBuffer()))}`;
@@ -218,14 +240,23 @@ export function imageThumbs(agent: string, refs: ImageRef[]): HTMLElement {
     const cap = h("div", "aw-note", imageLabel(r));
     const t = h("div", "aw-img", img, cap);
     t.dataset.imageId = r.id;
-    imageUrl(agent, r.id).then(
+    t.dataset.thumbOf = agent;
+    const load = () => imageUrl(agent, r.id).then(
       (u) => (img.src = u),
       (e: Error) => {
         img.remove();
+        if (e instanceof ImageRemoved) {
+          cap.className = "aw-note";
+          t.dataset.removed = "1";
+          cap.textContent = `${imageLabel(r)}: removed (${e.message})`;
+          return;
+        }
         cap.className = "aw-err";
         cap.textContent = `${imageLabel(r)}: AnviDeck's copy could not be read (${e.message})`;
       },
     );
+    thumbs.set(t, load);
+    void load();
     box.append(t);
   }
   return box;

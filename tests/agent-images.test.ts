@@ -262,6 +262,8 @@ describe("an agent is sent images (#308)", () => {
     expect(r.status).toBe(200);
     expect(r.headers.get("content-type")).toBe("image/jpeg");
     expect(r.headers.get("x-content-type-options")).toBe("nosniff");
+    // Not kept in the browser's cache, so a cleared image does not live on there (#325).
+    expect(r.headers.get("cache-control")).toBe("no-store");
     expect(new Uint8Array(await r.arrayBuffer())).toEqual(bytes("a-37x23.jpg"));
     // Another agent's name for it, a made-up one, and a path out of the folder: 404.
     expect((await get(`other/images/${id}`)).status).toBe(404);
