@@ -27,6 +27,7 @@ import {
   type HostLoad,
   type TLine,
   type ToolCall,
+  InFlight,
 } from "../ui/components/agents-model";
 import { readAgentSession, trimRecord } from "../server/readers/agent-session";
 import { agentsScreenRoutes } from "../server/routes/agents-screen";
@@ -679,5 +680,33 @@ describe("the list's state in the Agents screen's messages (#299, #297)", () => 
     expect(mayBeStale({ running: true })).toBe(false);
     expect(mayBeStale({ running: false })).toBe(true);
     expect(mayBeStale({ running: false, runsElsewhere: { pid: 1 } })).toBe(true);
+  });
+});
+
+describe("writes in flight are kept outside the buttons (#331)", () => {
+  test("a second press while the write is out sends nothing; the key is free once it answers", async () => {
+    const f = new InFlight();
+    let release!: () => void;
+    let sent = 0, redraws = 0;
+    const send = () => { sent++; return new Promise<void>((r) => (release = r)); };
+    const first = f.once("a|run", send, () => redraws++);
+    expect(f.has("a|run")).toBe(true);
+    expect(redraws).toBe(1);
+    expect(await f.once("a|run", send, () => redraws++)).toBe(false);
+    expect(sent).toBe(1);
+    // Another action, or another agent, is not held by it.
+    expect(f.has("a|compact")).toBe(false);
+    expect(f.has("b|run")).toBe(false);
+    release();
+    expect(await first).toBe(true);
+    expect(f.has("a|run")).toBe(false);
+    expect(redraws).toBe(2);
+  });
+  test("a write that throws frees its key and is redrawn", async () => {
+    const f = new InFlight();
+    let redraws = 0;
+    await expect(f.once("k", async () => { throw new Error("refused"); }, () => redraws++)).rejects.toThrow("refused");
+    expect(f.has("k")).toBe(false);
+    expect(redraws).toBe(2);
   });
 });
