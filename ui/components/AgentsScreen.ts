@@ -69,6 +69,7 @@ import {
   ARM_MS,
   isArmed,
   pressTwice,
+  InFlight,
 } from "./agents-model";
 
 export interface AgentsScreenDeps {
@@ -132,7 +133,17 @@ const S = {
   commands: new Map<string, Load<CommandsAnswer>>(),
   /** Clear on the Turns card, by agent id: armed, sending, or what it answered (#329). */
   clear: new Map<string, TwoPress>(),
+  /** Each agent card's answer line (what Stop, Resume, Compact, Push… said), built once per agent so a redraw keeps it (#331). */
+  outs: new Map<string, HTMLElement>(),
+  /** Writes in flight, by agent and action: their buttons are drawn disabled until the answer (#331). */
+  busy: new InFlight(),
 };
+
+/** Draw a button disabled while its write is out (#331). */
+function held<B extends HTMLButtonElement | HTMLInputElement>(b: B, key: string): B {
+  if (S.busy.has(key)) b.disabled = true;
+  return b;
+}
 
 type CommandsAnswer = { at: string; commands: AgentCommand[] } | { at?: string; commands: null; unread: string };
 
@@ -166,10 +177,10 @@ function hostAgents(): HostAgent[] {
   return r && r.state === "ok" ? (r.agents as unknown as HostAgent[]) : [];
 }
 
-function loadOverview(): void {
-  getJson<Overview>("/api/agents").then(
-    (o) => (S.overview = { state: "ok", data: o, readAt: new Date().toISOString() }),
-    (e: Error) => (S.overview = { state: "error", error: e.message }),
+function loadOverview(): Promise<void> {
+  return getJson<Overview>("/api/agents").then(
+    (o) => void (S.overview = { state: "ok", data: o, readAt: new Date().toISOString() }),
+    (e: Error) => void (S.overview = { state: "error", error: e.message }),
   ).finally(paint);
 }
 
@@ -423,18 +434,19 @@ function githubLine(): HTMLElement {
   const save = el("button", "aw-btn sm", "Save") as HTMLButtonElement;
   save.id = "aw-github-save";
   save.disabled = pick.value === current;
-  save.onclick = async () => {
-    save.disabled = true;
+  held(save, "settings|github");
+  pick.disabled = S.busy.has("settings|github");
+  save.onclick = () => void S.busy.once("settings|github", async () => {
+    const access = pick.value as GithubAccess;
     try {
-      await write("POST", "/api/agents/settings/github-access", { access: pick.value });
-      G.said = { ok: true, text: `Saved. Agents started or resumed from now on get ${githubAccessInfo(pick.value as GithubAccess).label}; running ones keep what they started with.` };
+      await write("POST", "/api/agents/settings/github-access", { access });
+      G.said = { ok: true, text: `Saved. Agents started or resumed from now on get ${githubAccessInfo(access).label}; running ones keep what they started with.` };
       G.pick = null;
       loadOverview();
     } catch (e) {
       G.said = { ok: false, text: `Not saved: ${e instanceof WriteError ? e.message : (e as Error).message}` };
-      paint();
     }
-  };
+  }, paint);
   line.append(pick, " ", save);
   if (G.said) {
     const said = el("span", G.said.ok ? "aw-ok" : "aw-err", ` ${G.said.text}`);
@@ -445,7 +457,11 @@ function githubLine(): HTMLElement {
 }
 
 /** What the last notification save said, kept across repaints. */
-const N = { said: null as { ok: boolean; text: string } | null };
+const N = {
+  said: null as { ok: boolean; text: string } | null,
+  /** The box being saved and the value it was ticked to, drawn so until the answer (#331). */
+  saving: null as { kind: string; on: boolean } | null,
+};
 
 /**
  * Desktop notifications (#314): a box per kind, saved when ticked. Only the desktop app notifies,
@@ -480,10 +496,10 @@ function usageBlock(a: HostAgent, out: HTMLElement): HTMLElement {
   ctx.dataset.context = "";
   const row = el("div", "aw-usage-row", bar, ctx);
   if (!a.runsElsewhere && ((a.running && !a.exiting) || a.sessionId)) {
-    const b = el("button", "aw-btn sm", "Compact");
+    const b = held(el("button", "aw-btn sm", "Compact"), `${a.id}|compact`);
     b.dataset.act = "compact";
     b.title = "Send /compact: Claude Code summarises the conversation so far to free context. A running agent does it once its turn is over.";
-    b.onclick = () => void compactAgent(a, out, b);
+    b.onclick = () => void S.busy.once(`${a.id}|compact`, () => compactAgent(a, out), paint);
     row.append(" ", b);
   }
   box.append(row, el("div", "aw-note", turnText(a.lastTurn)));
@@ -493,20 +509,19 @@ function usageBlock(a: HostAgent, out: HTMLElement): HTMLElement {
 }
 
 /** Run one write from a card's button, saying what happened in the card's line. */
-async function cardWrite(out: HTMLElement, b: HTMLButtonElement, label: string, url: string, done: string): Promise<void> {
-  b.disabled = true;
-  out.className = "aw-composer-out aw-note";
-  out.textContent = `${label}…`;
-  try {
-    await write("POST", url);
-    out.className = "aw-composer-out aw-ok";
-    out.textContent = done;
-  } catch (e) {
-    out.className = "aw-composer-out aw-err";
-    out.textContent = `${label} refused: ${(e as Error).message}`;
-  } finally {
-    b.disabled = false;
-  }
+async function cardWrite(out: HTMLElement, key: string, label: string, url: string, done: string): Promise<void> {
+  await S.busy.once(key, async () => {
+    out.className = "aw-composer-out aw-note";
+    out.textContent = `${label}…`;
+    try {
+      await write("POST", url);
+      out.className = "aw-composer-out aw-ok";
+      out.textContent = done;
+    } catch (e) {
+      out.className = "aw-composer-out aw-err";
+      out.textContent = `${label} refused: ${(e as Error).message}`;
+    }
+  }, paint);
 }
 
 /**
@@ -524,10 +539,10 @@ function tasksBlock(a: HostAgent, out: HTMLElement): HTMLElement | null {
     const note = el("div", a.hold.kept ? "aw-note" : "aw-warn", holdText(a.hold, running, a.status));
     note.dataset.hold = a.hold.kept ? "kept" : (a.hold.endsBy ?? "");
     if (!a.hold.kept && running) {
-      const k = el("button", "aw-btn sm", "Keep running");
+      const k = held(el("button", "aw-btn sm", "Keep running"), `${a.id}|keep`);
       k.dataset.act = "keep-running";
       k.title = "Don't end its Claude Code at the limit: it keeps a run slot until its tasks end and Claude Code has reported them, or you stop it.";
-      k.onclick = () => void cardWrite(out, k, "Keep running", `${base}/tasks/keep`, "Kept running: AnviDeck no longer ends it at the limit.");
+      k.onclick = () => void cardWrite(out, `${a.id}|keep`, "Keep running", `${base}/tasks/keep`, "Kept running: AnviDeck no longer ends it at the limit.");
       note.append(" ", k);
     }
     box.append(note);
@@ -539,10 +554,10 @@ function tasksBlock(a: HostAgent, out: HTMLElement): HTMLElement | null {
     const row = el("div", `aw-task${t.running ? "" : " ended"}`, el("span", "", taskText(t)));
     row.dataset.task = t.id;
     if (t.running && canStop && !t.stopAsked) {
-      const b = el("button", "aw-btn sm", "Stop");
+      const b = held(el("button", "aw-btn sm", "Stop"), `${a.id}|task|${t.id}`);
       b.dataset.act = "stop-task";
       b.title = "Stop only this task, as in the terminal's /tasks; the agent keeps running";
-      b.onclick = () => void cardWrite(out, b, "Stop task", `${base}/tasks/${encodeURIComponent(t.id)}/stop`, "Asked Claude Code to stop the task; the card shows when it has ended.");
+      b.onclick = () => void cardWrite(out, `${a.id}|task|${t.id}`, "Stop task", `${base}/tasks/${encodeURIComponent(t.id)}/stop`, "Asked Claude Code to stop the task; the card shows when it has ended.");
       row.append(" ", b);
     }
     box.append(row);
@@ -563,9 +578,9 @@ function mcpBlock(a: HostAgent, out: HTMLElement): HTMLElement {
     const row = el("div", `aw-mcp-row ${s.status}`, el("span", "", mcpServerText(s)));
     row.dataset.server = s.name;
     if (canAct && s.status === "failed") {
-      const b = el("button", "aw-btn sm", "Reconnect");
+      const b = held(el("button", "aw-btn sm", "Reconnect"), `${a.id}|mcp|${s.name}`);
       b.dataset.act = "mcp-reconnect";
-      b.onclick = () => void cardWrite(out, b, `Reconnect ${s.name}`, `/api/agents/${encodeURIComponent(a.id)}/mcp/${encodeURIComponent(s.name)}/reconnect`, `${s.name}: Claude Code reconnected it; the line shows its state as read again.`);
+      b.onclick = () => void cardWrite(out, `${a.id}|mcp|${s.name}`, `Reconnect ${s.name}`, `/api/agents/${encodeURIComponent(a.id)}/mcp/${encodeURIComponent(s.name)}/reconnect`, `${s.name}: Claude Code reconnected it; the line shows its state as read again.`);
       row.append(" ", b);
     }
     box.append(row);
@@ -579,8 +594,7 @@ function mcpBlock(a: HostAgent, out: HTMLElement): HTMLElement {
 }
 
 /** Compact (#309): /compact as a message; a finished agent offers to resume with it instead. */
-async function compactAgent(a: HostAgent, out: HTMLElement, b: HTMLButtonElement): Promise<void> {
-  b.disabled = true;
+async function compactAgent(a: HostAgent, out: HTMLElement): Promise<void> {
   out.className = "aw-composer-out aw-note";
   out.textContent = "Compact…";
   try {
@@ -593,7 +607,8 @@ async function compactAgent(a: HostAgent, out: HTMLElement, b: HTMLButtonElement
     if (e instanceof WriteError && e.status === 409 && e.body.resumable === true) {
       const r = el("button", "aw-btn sm", "Resume to compact");
       r.dataset.act = "resume-compact";
-      r.onclick = async () => {
+      // The line it sits in is kept across redraws; the run key also holds Resume beside it.
+      r.onclick = () => void S.busy.once(`${a.id}|run`, async () => {
         r.disabled = true;
         try {
           await write("POST", `/api/agents/${encodeURIComponent(a.id)}/resume`, { prompt: "/compact" });
@@ -603,11 +618,9 @@ async function compactAgent(a: HostAgent, out: HTMLElement, b: HTMLButtonElement
           out.className = "aw-composer-out aw-err";
           out.textContent = (e2 as Error).message;
         }
-      };
+      }, paint);
       out.append(" ", r);
     }
-  } finally {
-    b.disabled = false;
   }
 }
 
@@ -627,18 +640,23 @@ function notifyLine(): HTMLElement {
     const box = el("input") as HTMLInputElement;
     box.type = "checkbox";
     box.id = `aw-notify-${k.kind}`;
-    box.checked = s.settings[k.kind];
+    box.checked = N.saving?.kind === k.kind ? N.saving.on : s.settings[k.kind];
     box.disabled = !desktop;
-    box.onchange = async () => {
-      box.disabled = true;
-      try {
-        await write("POST", "/api/agents/settings/notifications", { [k.kind]: box.checked });
-        N.said = { ok: true, text: `Saved: ${k.label.toLowerCase()} ${box.checked ? "on" : "off"}.` };
-        loadOverview();
-      } catch (e) {
-        N.said = { ok: false, text: `Not saved: ${e instanceof WriteError ? e.message : (e as Error).message}` };
-        paint();
-      }
+    held(box, "settings|notify");
+    box.onchange = () => {
+      const on = box.checked;
+      void S.busy.once("settings|notify", async () => {
+        N.saving = { kind: k.kind, on };
+        try {
+          await write("POST", "/api/agents/settings/notifications", { [k.kind]: on });
+          N.said = { ok: true, text: `Saved: ${k.label.toLowerCase()} ${on ? "on" : "off"}.` };
+          await loadOverview();
+        } catch (e) {
+          N.said = { ok: false, text: `Not saved: ${e instanceof WriteError ? e.message : (e as Error).message}` };
+        } finally {
+          N.saving = null;
+        }
+      }, paint);
     };
     const lab = el("label", "");
     lab.title = k.means;
@@ -762,18 +780,21 @@ const resumePickers = new Map<string, RunOptionsPicker>();
 
 function controls(a: HostAgent, out: HTMLElement): HTMLElement {
   const box = el("span", "r");
-  const act = async (label: string, url: string, body?: unknown) => {
-    out.className = "aw-composer-out aw-note";
-    out.textContent = `${label}…`;
-    try {
-      await write("POST", url, body);
-      out.className = "aw-composer-out aw-ok";
-      out.textContent = `${label}: done.`;
-    } catch (e) {
-      out.className = "aw-composer-out aw-err";
-      out.textContent = `${label} refused: ${(e as Error).message}`;
-    }
-  };
+  // Stop, Interrupt and Resume share one key: while one is out, none of them is sent again.
+  const key = `${a.id}|run`;
+  const act = (label: string, url: string, body?: unknown) =>
+    S.busy.once(key, async () => {
+      out.className = "aw-composer-out aw-note";
+      out.textContent = `${label}…`;
+      try {
+        await write("POST", url, body);
+        out.className = "aw-composer-out aw-ok";
+        out.textContent = `${label}: done.`;
+      } catch (e) {
+        out.className = "aw-composer-out aw-err";
+        out.textContent = `${label} refused: ${(e as Error).message}`;
+      }
+    }, paint);
   if (a.runsElsewhere) {
     // Another server runs it (#104): no Stop or Resume here, say where it is instead.
     const note = el("span", "aw-note", `${elsewhereText(a.runsElsewhere)}; act on it there `);
@@ -786,7 +807,7 @@ function controls(a: HostAgent, out: HTMLElement): HTMLElement {
     }
     box.append(note);
   } else if (a.running && !a.exiting) {
-    const stop = el("button", "aw-btn sm bad", "Stop");
+    const stop = held(el("button", "aw-btn sm bad", "Stop"), key);
     stop.dataset.act = "stop";
     stop.onclick = () => void act("Stop", `/api/agents/${encodeURIComponent(a.id)}/stop`);
     // Its mode can be changed while it runs (#306); Full access is set when an agent starts.
@@ -803,12 +824,12 @@ function controls(a: HostAgent, out: HTMLElement): HTMLElement {
     } else if (a.interrupting) {
       box.append(el("span", "aw-note", "interrupting… "));
     } else {
-      const intr = el("button", "aw-btn sm", "Interrupt");
+      const intr = held(el("button", "aw-btn sm", "Interrupt"), key);
       intr.dataset.act = "interrupt";
       intr.title = "Stop what it is doing now; it stays running and waits for your message (no resume needed). Requests it asked are withdrawn.";
       intr.onclick = () =>
-        void act("Interrupt", `/api/agents/${encodeURIComponent(a.id)}/interrupt`).then(() => {
-          if (out.classList.contains("aw-ok")) S.composers.get(a.id)?.querySelector("textarea")?.focus();
+        void act("Interrupt", `/api/agents/${encodeURIComponent(a.id)}/interrupt`).then((sent) => {
+          if (sent && out.classList.contains("aw-ok")) S.composers.get(a.id)?.querySelector("textarea")?.focus();
         });
       box.append(intr, " ");
     }
@@ -820,7 +841,7 @@ function controls(a: HostAgent, out: HTMLElement): HTMLElement {
       note.dataset.exiting = a.exiting.endsBy;
       box.append(note);
     }
-    const resume = el("button", "aw-btn sm", "Resume");
+    const resume = held(el("button", "aw-btn sm", "Resume"), key);
     resume.dataset.act = "resume";
     resume.title = "Resume its session; the message box's text, if any, is the prompt (else \"Continue.\")";
     // The model and effort it resumes on (#305): what it had, unless chosen again here.
@@ -845,8 +866,8 @@ function controls(a: HostAgent, out: HTMLElement): HTMLElement {
         out.textContent = "Still reading an image; resume once its thumbnail shows.";
         return;
       }
-      void act("Resume", `/api/agents/${encodeURIComponent(a.id)}/resume`, { prompt: ta?.value ?? "", ...o.body, ...tray?.body() }).then(() => {
-        if (out.classList.contains("aw-ok")) {
+      void act("Resume", `/api/agents/${encodeURIComponent(a.id)}/resume`, { prompt: ta?.value ?? "", ...o.body, ...tray?.body() }).then((sent) => {
+        if (sent && out.classList.contains("aw-ok")) {
           if (ta) ta.value = "";
           tray?.clear();
         }
@@ -856,7 +877,7 @@ function controls(a: HostAgent, out: HTMLElement): HTMLElement {
   }
   // An agent under Agent GitHub access None commits but cannot push (#147): you do it, here (#268).
   if (!a.runsElsewhere && !a.running && a.githubAccess === "none") {
-    const push = el("button", "aw-btn sm", "Push and open the PR…");
+    const push = held(el("button", "aw-btn sm", "Push and open the PR…"), `${a.id}|push`);
     push.dataset.act = "push-pr";
     push.title = "Show what would be pushed and the PR it would open, then push on your login when you confirm";
     push.onclick = () => void pushPanel(a, out);
@@ -917,7 +938,7 @@ async function pushPanel(a: HostAgent, out: HTMLElement): Promise<void> {
   panel.dataset.branch = p.branch;
   out.className = "aw-composer-out";
   out.replaceChildren(panel);
-  go.onclick = async () => {
+  go.onclick = () => void S.busy.once(`${a.id}|push`, async () => {
     go.disabled = true;
     said.className = "aw-note";
     said.textContent = "Pushing…";
@@ -933,7 +954,7 @@ async function pushPanel(a: HostAgent, out: HTMLElement): Promise<void> {
       said.className = "aw-err";
       said.textContent = `Refused: ${(e as Error).message}`;
     }
-  };
+  }, paint);
 }
 
 /** The message box (#79), built once per agent. A refused message offers to resume with it. */
@@ -1066,7 +1087,8 @@ function hostCard(a: HostAgent, compact: boolean): HTMLElement {
   const { tl, lines, session } = timelineFor(a);
   const card = el("div", "aw-card");
   card.dataset.agent = a.id;
-  const out = el("div", "aw-composer-out");
+  let out = S.outs.get(a.id);
+  if (!out) S.outs.set(a.id, (out = el("div", "aw-composer-out")));
   const title = el("b", "", agentLabel(a));
   title.title = a.prompt;
   const head = el("div", "aw-card-head", el("span", `aw-dot ${hostTone(a)}`), title,

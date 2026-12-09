@@ -859,3 +859,31 @@ export function pressTwice(s: TwoPress | undefined, label: string, now: number):
   if (isArmed(s, label, now)) return { act: "send", next: { label, busy: true } };
   return { act: "arm", next: { label, at: now } };
 }
+
+/**
+ * Writes in flight on the Agents screen (#331), by key (agent id and action). Kept outside the
+ * buttons: the screen is drawn again whenever an update arrives, and a button that only disabled
+ * itself was drawn live again before the answer came, so a second press sent the write twice.
+ */
+export class InFlight {
+  private readonly keys = new Set<string>();
+  has(key: string): boolean {
+    return this.keys.has(key);
+  }
+  /**
+   * Run `send` unless a write under `key` is already out; `redraw` is called as it starts and
+   * once it has ended, so buttons are drawn from this state. Resolves false when not run.
+   */
+  async once(key: string, send: () => Promise<void>, redraw: () => void): Promise<boolean> {
+    if (this.keys.has(key)) return false;
+    this.keys.add(key);
+    redraw();
+    try {
+      await send();
+    } finally {
+      this.keys.delete(key);
+      redraw();
+    }
+    return true;
+  }
+}
