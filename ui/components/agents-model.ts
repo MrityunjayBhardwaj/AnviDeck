@@ -834,6 +834,33 @@ export function mayBeStale(a: { running: boolean; runsElsewhere?: unknown }): bo
 }
 
 /**
+ * A button pressed twice to confirm (Clear on the Turns card, #329). Its state is kept per agent
+ * outside the button, because the card is drawn again whenever an update arrives: kept on the
+ * button, a redraw between the two presses made the second press only arm it again.
+ * The second press counts only for the same offer (`label`, which names what would go) and
+ * within `ARM_MS`; while the write is out, further presses do nothing.
+ */
+export interface TwoPress {
+  label: string;
+  /** When it was armed; absent once a write has answered. */
+  at?: number;
+  busy?: boolean;
+  /** What came of the last write, shown until the next press. */
+  said?: string;
+}
+export const ARM_MS = 10_000;
+
+export function isArmed(s: TwoPress | undefined, label: string, now: number): boolean {
+  return !!s && s.at !== undefined && s.label === label && now - s.at <= ARM_MS;
+}
+
+export function pressTwice(s: TwoPress | undefined, label: string, now: number): { act: "arm" | "send" | "wait"; next: TwoPress } {
+  if (s?.busy) return { act: "wait", next: s };
+  if (isArmed(s, label, now)) return { act: "send", next: { label, busy: true } };
+  return { act: "arm", next: { label, at: now } };
+}
+
+/**
  * Writes in flight on the Agents screen (#331), by key (agent id and action). Kept outside the
  * buttons: the screen is drawn again whenever an update arrives, and a button that only disabled
  * itself was drawn live again before the answer came, so a second press sent the write twice.

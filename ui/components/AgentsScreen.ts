@@ -65,6 +65,10 @@ import {
   type SavedFocus,
   type Timeline,
   type ToolCall,
+  type TwoPress,
+  ARM_MS,
+  isArmed,
+  pressTwice,
   InFlight,
 } from "./agents-model";
 
@@ -127,6 +131,8 @@ const S = {
   undo: new Map<string, { n: number; plan: Load<UndoPlan>; said?: { ok: boolean; text: string } }>(),
   /** A running agent's slash commands (#309), read when "/" is typed in its message box. */
   commands: new Map<string, Load<CommandsAnswer>>(),
+  /** Clear on the Turns card, by agent id: armed, sending, or what it answered (#329). */
+  clear: new Map<string, TwoPress>(),
   /** Each agent card's answer line (what Stop, Resume, Compact, Push… said), built once per agent so a redraw keeps it (#331). */
   outs: new Map<string, HTMLElement>(),
   /** Writes in flight, by agent and action: their buttons are drawn disabled until the answer (#331). */
@@ -1282,12 +1288,12 @@ function planBlock(tl: Timeline, compact: boolean): HTMLElement {
 
 // ── checkpoints per turn (#248) ─────────────────────────────────────────────────────────────
 
-function loadTurns(id: string, key: string): void {
+function loadTurns(id: string, key: string): Promise<void> {
   const had = S.turns.get(id);
   S.turns.set(id, { key, load: had?.load.state === "ok" ? had.load : { state: "loading" } });
-  getJson<CheckpointsAnswer>(`/api/agents/${encodeURIComponent(id)}/checkpoints`).then(
-    (r) => S.turns.set(id, { key, load: { state: "ok", data: r, readAt: new Date().toISOString() } }),
-    (e: Error) => S.turns.set(id, { key, load: { state: "error", error: e.message } }),
+  return getJson<CheckpointsAnswer>(`/api/agents/${encodeURIComponent(id)}/checkpoints`).then(
+    (r) => void S.turns.set(id, { key, load: { state: "ok", data: r, readAt: new Date().toISOString() } }),
+    (e: Error) => void S.turns.set(id, { key, load: { state: "error", error: e.message } }),
   ).finally(paint);
 }
 
@@ -1471,27 +1477,37 @@ function turnsCard(a: HostAgent): HTMLElement {
   }
   const offer = clearOffer(d);
   if (offer) {
-    const clear = el("button", "aw-btn sm", offer.label);
+    const st = S.clear.get(a.id);
+    const armed = isArmed(st, offer.label, Date.now());
+    const clear = el("button", "aw-btn sm", st?.busy ? "Clearing…" : armed ? offer.armed : offer.label);
     clear.dataset.act = "checkpoints-clear";
+    if (armed) clear.dataset.armed = "1";
+    clear.disabled = !!st?.busy;
     clear.title = offer.title;
-    const out = el("span", "aw-note");
+    const out = el("span", st?.said ? "aw-err" : "aw-note", st?.said ? ` ${st.said}` : "");
     clear.onclick = async () => {
-      if (clear.dataset.armed !== "1") {
-        clear.dataset.armed = "1";
-        clear.textContent = offer.armed;
+      const p = pressTwice(S.clear.get(a.id), offer.label, Date.now());
+      S.clear.set(a.id, p.next);
+      if (p.act === "arm") {
+        // Draw it unarmed again once the press no longer counts.
+        setTimeout(paint, ARM_MS + 50);
+        paint();
         return;
       }
-      clear.disabled = true;
+      if (p.act === "wait") return;
+      paint();
       try {
         await write("POST", `/api/agents/${encodeURIComponent(a.id)}/checkpoints/clear`);
         S.undo.delete(a.id);
         forgetImages(a.id);
-        loadTurns(a.id, S.turns.get(a.id)?.key ?? "");
+        // Stay "Clearing…" until the card is read again, so the old offer is not drawn live meanwhile.
+        await loadTurns(a.id, S.turns.get(a.id)?.key ?? "");
+        S.clear.delete(a.id);
       } catch (e) {
-        out.className = "aw-err";
-        out.textContent = ` Clear refused: ${(e as Error).message}`;
-        clear.disabled = false;
+        S.clear.set(a.id, { label: offer.label, said: `Clear refused: ${(e as Error).message}` });
+        loadTurns(a.id, S.turns.get(a.id)?.key ?? "");
       }
+      paint();
     };
     c.append(el("div", "", clear, out));
   }
