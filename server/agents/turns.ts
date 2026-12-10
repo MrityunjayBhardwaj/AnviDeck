@@ -25,7 +25,7 @@ import { CheckpointError } from "./checkpoints";
 import { readLiveSessionsReport } from "../readers/sessions";
 import { sessionEdits, type SessionEdits } from "../readers/session-edits";
 import { agentFolders, LIVE_STATUSES } from "./registry";
-import type { CheckpointsAnswer, UndoAnswer, UndoPlan } from "../../shared/checkpoint-types";
+import type { CheckpointEntry, CheckpointsAnswer, PendingRewind, RewindAnswer, UndoAnswer, UndoPlan } from "../../shared/checkpoint-types";
 import type { ReadReport } from "../../shared/types";
 
 type SessionsRead = () => { sessions: { sessionId: string; pid: number; cwd: string; status: string }[]; report: ReadReport };
@@ -186,8 +186,11 @@ export class AgentTurns {
     }
   }
 
-  /** Undo: put the folder back to checkpoint `n`. `{ current }` is the tree the preview showed. */
-  async undo(id: string, nIn: string, body: Record<string, unknown>): Promise<UndoAnswer> {
+  /**
+   * Undo: put the folder back to checkpoint `n`. `{ current }` is the tree the preview showed.
+   * `then` runs under the same hold once the folder is back (Rewind to here marks the agent there, #310).
+   */
+  async undo(id: string, nIn: string, body: Record<string, unknown>, then?: (r: UndoAnswer) => void): Promise<UndoAnswer> {
     const n = this.num(nIn);
     if (typeof body.current !== "string" || !SHA.test(body.current)) throw new HostError(400, "current must be the folder's snapshot the preview showed (40 hex)");
     const a = this.host.get(id);
@@ -200,13 +203,66 @@ export class AgentTurns {
       const again = this.busy(this.host.get(id)).why;
       if (again) throw new HostError(409, `Undo refused: ${again}`, { refusal: "busy" });
       const r = await store.undo(id, a.cwd, n, body.current, a.runs);
-      return { agentId: id, before: r.before.n, after: r.after.n, to: n, changeCount: r.after.changeCount };
+      const out = { agentId: id, before: r.before.n, after: r.after.n, to: n, changeCount: r.after.changeCount };
+      if (then) {
+        try {
+          then(out);
+        } catch (e) {
+          // The files are back already: say so, and how to undo it, with why the rest failed.
+          const why = e instanceof HostError ? e.message : (e as Error).message;
+          throw new HostError(e instanceof HostError ? e.status : 503, `the folder was put back to checkpoint #${n} (checkpoint #${out.before} keeps what it was just before), but the conversation was not rewound: ${why}`, { undo: out });
+        }
+      }
+      return out;
     } catch (e) {
       if (e instanceof CheckpointError) this.refused(e);
       throw e;
     } finally {
       this.host.release(id);
     }
+  }
+
+  /**
+   * Rewind to here (#310): the agent's next resume goes on from the end of turn `n`, in a new
+   * session forked from the one that turn was in, which is kept as it was. With `{ files: true,
+   * current }` the folder is put back to the same checkpoint in the same step, through Undo and all
+   * its refusals; with `{ files: false }` the files stay as they are. Never while the agent runs.
+   */
+  async rewind(id: string, nIn: string, body: Record<string, unknown>): Promise<RewindAnswer> {
+    const n = this.num(nIn);
+    if (typeof body.files !== "boolean") throw new HostError(400, "files must be true (put the files back too) or false (the conversation only)");
+    const a = this.host.get(id);
+    if (a.runsElsewhere) throw new HostError(409, `Rewind refused: it runs on another AnviDeck server (pid ${a.runsElsewhere.pid}); stop it there first`, { refusal: "busy" });
+    if (a.running || LIVE_STATUSES.has(a.status)) throw new HostError(409, `Rewind refused: it is ${a.status}; stop it first, a session in use cannot be rewound`, { refusal: "busy" });
+    const { records } = this.store().read(id);
+    const cp = records.find((r): r is CheckpointEntry => r.kind === "checkpoint" && r.n === n);
+    if (!cp) throw new HostError(404, `checkpoint #${n} is not in this agent's record`);
+    if (!cp.conversation)
+      throw new HostError(409, `checkpoint #${n} marks no point in the conversation: only the end of a turn does, and turns recorded before Rewind was added do not`, { refusal: "no-conversation" });
+    const rewind: PendingRewind = { n, sessionId: cp.conversation.sessionId, at: cp.conversation.at, files: body.files, setAt: new Date().toISOString() };
+    if (!body.files) {
+      this.host.hold(id, a.cwd, `Rewind to checkpoint ${n} is being marked`);
+      try {
+        this.host.setRewind(id, rewind);
+      } finally {
+        this.host.release(id);
+      }
+      return { agentId: id, rewind, undo: null };
+    }
+    const undo = await this.undo(id, nIn, body, () => this.host.setRewind(id, rewind));
+    return { agentId: id, rewind, undo };
+  }
+
+  /** Drop a rewind that waits for the next resume (#310): that resume goes on from where the session ended. */
+  cancelRewind(id: string): { agentId: string; cancelled: true } {
+    const a = this.host.get(id);
+    this.host.hold(id, a.cwd, "its rewind is being cancelled");
+    try {
+      this.host.setRewind(id, null);
+    } finally {
+      this.host.release(id);
+    }
+    return { agentId: id, cancelled: true };
   }
 
   /**

@@ -24,6 +24,7 @@ import { modeLine } from "../../shared/agent-modes";
 import type { CliRecord, HookLogRow, MeterRow } from "../../shared/agents-screen-types";
 import { messagesIn, type DeliveryState } from "../../shared/agent-messages";
 import type { SessionShared } from "../../shared/agent-session-shared";
+import type { PendingRewind } from "../../shared/checkpoint-types";
 
 export interface TLine {
   at: string | null;
@@ -348,7 +349,11 @@ export function buildTimeline(input: TimelineInput): Timeline {
       }
       if (ev === "started" || ev === "resumed") {
         items.push({ kind: "you", at: l.at, text: str(m.prompt), ...(Array.isArray(m.images) && m.images.length ? { images: m.images as ImageRef[] } : {}) });
-        if (ev === "resumed") items.push({ kind: "event", at: l.at, text: "resumed", tone: "info" });
+        // Resumed from a rewind (#310): where the conversation was cut.
+        const rw = obj(m.rewoundTo);
+        if (ev === "resumed") items.push(str(rw.at)
+          ? { kind: "event", at: l.at, text: `resumed from the rewind to checkpoint #${rw.n}, as a new session: what came after that turn is not in its conversation (session ${str(rw.sessionId).slice(0, 8)} keeps it)`, tone: "warn" }
+          : { kind: "event", at: l.at, text: "resumed", tone: "info" });
         // Carried on from a terminal session (#311): said before its first turn.
         const from = obj(m.from);
         if (ev === "started" && str(from.sessionId)) items.push({ kind: "event", at: l.at, text: adoptedText(from as unknown as AdoptedFrom), tone: "info" });
@@ -376,6 +381,9 @@ export function buildTimeline(input: TimelineInput): Timeline {
         const answer = ev === "permission-withdrawn" ? "withdrawn" : str(m.behavior) === "allow" ? "allow" : "deny";
         if (t?.permission) Object.assign(t.permission, { answer, message: str(m.message) || undefined, reason: str(m.reason) || undefined });
         else items.push({ kind: "event", at: l.at, text: `permission ${answer}${m.reason ? ` (${str(m.reason)})` : ""}`, tone: answer === "allow" ? "ok" : "warn" });
+      } else if (ev === "rewound" || ev === "rewind-cancelled") {
+        // Rewind to here (#310): marked for the next resume, or dropped.
+        items.push({ kind: "event", at: l.at, text: ev === "rewound" ? `rewound to checkpoint #${m.to}${m.files ? ", with its files put back" : "; the files were left as they are"}: its next resume goes on from the end of that turn` : `the rewind to checkpoint #${m.to} was cancelled: its next resume goes on from where its session ended`, tone: "warn" });
       } else if (ev === "session-shared" || ev === "session-shared-ended") {
         // Another process on its session (#327): when it was found and when it ended.
         items.push({ kind: "event", at: l.at, text: ev === "session-shared" ? `another process (pid ${m.pid}, ${str(m.status)}) also runs its session, such as \`claude --resume\` in a terminal` : `the other process on its session (pid ${m.pid}) has ended`, tone: ev === "session-shared" ? "warn" : "info" });
@@ -676,6 +684,8 @@ export interface HostAgent {
   mcp?: McpReading;
   /** Another process also runs its Claude Code session (#327), or why that could not be looked at. */
   sessionShared?: SessionShared;
+  /** Rewind to here (#310): its next resume goes on from the end of this checkpoint's turn. */
+  rewind?: PendingRewind;
   pendingPermissions: { requestId: string; toolName: string; input: Record<string, unknown>; askedAt: string; decisionReason?: string; blockedPath?: string; toolUseId?: string; subagent?: { id: string; type?: string; description?: string } }[];
 }
 

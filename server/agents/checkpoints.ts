@@ -407,7 +407,7 @@ export class CheckpointStore {
   capture(
     id: string,
     cwd: string,
-    what: { when: CheckpointWhen; run: number; reason?: string; undoTo?: number },
+    what: { when: CheckpointWhen; run: number; reason?: string; undoTo?: number; conversation?: CheckpointEntry["conversation"] },
     extra?: () => Partial<Pick<CheckpointEntry, "mayIncludeNext">>,
   ): Promise<CheckpointEntry | null> {
     return this.serial(id, () => this.captureNow(id, cwd, what, extra));
@@ -416,7 +416,7 @@ export class CheckpointStore {
   private async captureNow(
     id: string,
     cwd: string,
-    what: { when: CheckpointWhen; run: number; reason?: string; undoTo?: number },
+    what: { when: CheckpointWhen; run: number; reason?: string; undoTo?: number; conversation?: CheckpointEntry["conversation"] },
     extra?: () => Partial<Pick<CheckpointEntry, "mayIncludeNext">>,
     snap?: Snapshot,
   ): Promise<CheckpointEntry | null> {
@@ -438,6 +438,7 @@ export class CheckpointStore {
         changeCount: count,
         ...(what.reason ? { reason: what.reason } : {}),
         ...(what.undoTo !== undefined ? { undoTo: what.undoTo } : {}),
+        ...(what.conversation ? { conversation: what.conversation } : {}),
         ...(extra ? extra() : {}),
       };
       this.append(id, entry);

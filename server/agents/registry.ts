@@ -1,3 +1,4 @@
+import type { PendingRewind } from "../../shared/checkpoint-types";
 import type { Compaction, ContextReading, PlanUsage, TurnTokens } from "../../shared/agent-usage";
 import type { McpReading } from "../../shared/agent-tasks";
 import type { AdoptedFrom } from "../../shared/agent-adopt";
@@ -173,6 +174,8 @@ export interface AgentRecord {
   planUsage?: PlanUsage;
   /** Its MCP servers and their state, as its session last reported them (#313); never their configuration. */
   mcp?: McpReading;
+  /** A rewind its next resume goes on from (#310); cleared once that resume reaches Claude Code. */
+  rewind?: PendingRewind;
   createdAt: string;
   updatedAt: string;
   runs: number;
