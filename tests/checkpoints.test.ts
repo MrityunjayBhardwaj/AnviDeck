@@ -433,6 +433,45 @@ describe("Undo through the routes' side (AgentTurns)", () => {
     expect(h.turns.list(a.id).undo).toEqual({ ok: true, warnings: [] });
   });
 
+  test("another AnviDeck agent's own live session is named as that agent, never as a terminal session, and is warned about once (#334)", async () => {
+    // Agent A works in a repo inside the folder agent B works in. B's Claude Code is listed in the
+    // live sessions under B's session, in B's folder, as Claude Code lists an SDK-started process.
+    const outer = project();
+    const inner = join(outer, "w");
+    mkdirSync(inner);
+    sh(["git", "init", "-q", "-b", "main"], inner);
+    writeFileSync(join(inner, "a.txt"), "a\n");
+    sh(["git", "add", "."], inner);
+    sh(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"], inner);
+    const ok = { status: "ok", errors: [] } as never;
+    let sessions: ReturnType<NonNullable<TurnsOpts["sessions"]>> = { sessions: [], report: ok };
+    let edits: ReturnType<NonNullable<TurnsOpts["edits"]>> = { edits: [], files: 0 };
+    const h = hostWith(async function* (o) {
+      yield { ...(init as object), session_id: o.cwd === outer ? "sess-b" : "sess-a" } as unknown as SDKMessage;
+      if (o.cwd === outer) await new Promise<never>((_, rej) => o.abortController!.signal.addEventListener("abort", () => rej(new Error("aborted"))));
+      yield result;
+    }, { sessions: () => sessions, edits: () => edits });
+    const a = h.host.start({ cwd: inner, prompt: "go" });
+    await until(() => whens(h.store, a.id).length === 2 && !h.host.get(a.id).running);
+    const b = h.host.start({ cwd: outer, prompt: "above" });
+    await until(() => h.host.get(b.id).sessionId === "sess-b" && h.host.get(b.id).status === "working");
+    sessions = { sessions: [{ sessionId: "sess-b", pid: 77, cwd: outer, status: "busy" }], report: ok };
+    const u = h.turns.list(a.id).undo;
+    expect(u).toEqual({ ok: true, warnings: [`agent ${b.id} is working in ${outer}, which holds this folder: make sure it is not editing here`] });
+    // What it edited is still read: an edit in A's folder refuses, named as the agent.
+    edits = { edits: [{ abs: join(inner, "a.txt"), tool: "Edit", at: "t1" }], files: 1 };
+    const why = h.turns.list(a.id).undo;
+    expect(why).toEqual({ ok: false, why: expect.stringContaining(`agent ${b.id}'s Claude Code session (pid 77) works in ${outer} but edited ${join(inner, "a.txt")}`) });
+    expect(JSON.stringify(why)).not.toContain("terminal");
+    h.host.stop(b.id);
+    await until(() => !h.host.get(b.id).running);
+    // Its record says it no longer runs, yet its Claude Code is still listed, in A's folder: its
+    // folders were not checked as a running agent's, so they are checked here, named as the agent.
+    edits = { edits: [], files: 0 };
+    sessions = { sessions: [{ sessionId: "sess-b", pid: 77, cwd: inner, status: "busy" }], report: ok };
+    expect(h.turns.list(a.id).undo).toEqual({ ok: false, why: `agent ${b.id}'s Claude Code session (pid 77) works in ${inner}` });
+  });
+
   test("a session working in another folder that edited a file in the agent's folder refuses Undo (#288)", async () => {
     const p = project();
     const elsewhere = mkdtempSync(join(tmpdir(), "anvideck-elsewhere-"));

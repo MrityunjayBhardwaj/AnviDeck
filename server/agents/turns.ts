@@ -94,8 +94,13 @@ export class AgentTurns {
     } catch (e) {
       return no(`whether another agent works in its folder could not be checked (${(e as Error).message})`);
     }
+    // An AnviDeck agent's Claude Code is a live session too, listed under its session (seen in #327):
+    // it is named as the agent, and the folders checked here as its own are not checked again (#334).
+    const agentOf = new Map(others.filter((o) => o.id !== a.id && o.sessionId).map((o) => [o.sessionId!, o]));
+    const checked = new Set<string>();
     for (const o of others) {
       if (o.id === a.id || !(o.running || o.runsElsewhere || LIVE_STATUSES.has(o.status))) continue;
+      if (o.sessionId) checked.add(o.sessionId);
       // Each folder it works in counts: its own and its extra folders (#305).
       for (const d of agentFolders(o)) {
         const there = realOr(d);
@@ -114,18 +119,21 @@ export class AgentTurns {
       return no(`the live Claude Code sessions could not all be read (${read.report.errors.join("; ")}), so whether one works in this folder is not known`);
     for (const t of read.sessions) {
       if (a.sessionId && t.sessionId === a.sessionId) continue;
-      const who = `a terminal Claude Code session (${t.sessionId.slice(0, 8) || "no session id"}, pid ${t.pid})`;
+      const agent = t.sessionId ? agentOf.get(t.sessionId) : undefined;
+      const who = agent ? `agent ${agent.id}'s Claude Code session (pid ${t.pid})` : `a terminal Claude Code session (${t.sessionId.slice(0, 8) || "no session id"}, pid ${t.pid})`;
+      // Its folders were checked above, as the agent's: only what it edited elsewhere is left to read.
+      const folderChecked = !!agent && checked.has(t.sessionId);
       // A folder not known is not "elsewhere" (#286).
       if (!t.cwd) return no(`${who} names no working folder, so whether it works in this folder is not known`);
       const there = realOr(t.cwd);
-      if (within(there, here)) return no(`${who} works in ${t.cwd}`);
+      if (!folderChecked && within(there, here)) return no(`${who} works in ${t.cwd}`);
       // Working elsewhere is not proof it does not edit here (#288): what it edited is in its
       // transcripts. Any edit of a file in this folder counts for as long as the session lives.
       const e = this.edits(t.sessionId, t.cwd);
       if (e.unreadable) return no(`${who} works in ${t.cwd}, and what it edited could not be read (${e.unreadable}), so whether it edits this folder is not known`);
       const hit = e.edits.findLast((x) => within(realFile(x.abs), here));
       if (hit) return no(`${who} works in ${t.cwd} but edited ${hit.abs} in this folder (${hit.tool}${hit.at ? ` at ${hit.at}` : ""}); it may edit here again while it runs`);
-      if (above(there, here)) warnings.push(`${who} works in ${t.cwd}, which holds this folder: make sure it is not editing here`);
+      if (!folderChecked && above(there, here)) warnings.push(`${who} works in ${t.cwd}, which holds this folder: make sure it is not editing here`);
     }
     return { why: null, warnings };
   }

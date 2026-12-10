@@ -146,7 +146,8 @@ function whoTouches(abs: string, deps: EditDeps): Touching[] {
   } catch (e) {
     read = { sessions: [], report: { status: "unreadable", errors: [(e as Error).message] } };
   }
-  return [...agents, ...terminalTouching(abs, read, listedAgents, { editsOf: deps.sessionEdits, keyOf: deps.keyOf })];
+  const agentOf = new Map(facts.filter((f) => f.sessionId).map((f) => [f.sessionId!, f.id]));
+  return [...agents, ...terminalTouching(abs, read, listedAgents, { editsOf: deps.sessionEdits, keyOf: deps.keyOf, agentOf })];
 }
 
 function agentsNow(deps: EditDeps): AgentFact[] {
