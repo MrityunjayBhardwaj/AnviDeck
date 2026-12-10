@@ -1009,8 +1009,9 @@ export class AgentHost {
     if (!found.sessionId) throw new HostError(409, "agent never reached Claude Code, so there is no session to resume; start a new one");
     // Two processes never run one session (#311): not one a terminal is running (`claude --resume`
     // on this agent's session, or the terminal session this agent was carried on from). The old
-    // process of this agent, still exiting, is AnviDeck's own and is ended for the resume below.
-    if (!exiting) this.refuseLiveInTerminal(found.sessionId, "resume it");
+    // process of this agent, still exiting, is AnviDeck's own and is ended for the resume below:
+    // it is listed under the same session and told apart by its parent, this server (#335).
+    this.refuseLiveInTerminal(found.sessionId, "resume it", exiting ? (pid) => this.isOwnProcess(pid) : undefined);
     // Images alone are a prompt of their own (#308); with neither, the session is told to go on.
     const typed = typeof promptIn === "string" ? promptIn.trim() : "";
     const images = this.takeImages(choices.images, typed);
@@ -2447,8 +2448,8 @@ export class AgentHost {
   }
 
   /** 409 while a terminal runs `sid`; 503 when that cannot be known (#311). */
-  private refuseLiveInTerminal(sid: string, doing: string): void {
-    const live = liveSession(sid, this.adoptDeps.liveSessions);
+  private refuseLiveInTerminal(sid: string, doing: string, skip?: (pid: number) => boolean): void {
+    const live = liveSession(sid, this.adoptDeps.liveSessions, skip);
     if (live && "unknown" in live) throw new HostError(503, `${live.unknown}, so whether a terminal runs this session is not known; did not ${doing}`);
     if (live) throw new HostError(409, `its session is running in a terminal now (pid ${live.pid}, ${live.status}); two processes must never run one session, so AnviDeck did not ${doing}. End it there first`, { live });
   }

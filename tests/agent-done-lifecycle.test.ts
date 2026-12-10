@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Options, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
-import { AgentHost, HostError, type QueryFn } from "../server/agents/host";
+import { AgentHost, HostError, type HostDeps, type QueryFn } from "../server/agents/host";
+import type { LiveSession, ReadReport } from "../shared/types";
 import { AgentRegistry } from "../server/agents/registry";
 import { loginOnlyEnv, type ClaudeBinary } from "../server/agents/login";
 
@@ -32,7 +33,7 @@ const aborted = (o: Options) => new Promise<never>((_, rej) => o.abortController
 type Script = (o: Options, n: number) => AsyncGenerator<SDKMessage>;
 
 /** A fake Claude Code: `script` gets the run's options and which call this is (0, 1, ...). */
-function host(script: Script, timing: { exitGraceMs?: number; messageWaitMs?: number; handoffWaitMs?: number } = {}) {
+function host(script: Script, timing: { exitGraceMs?: number; messageWaitMs?: number; handoffWaitMs?: number } = {}, more: Pick<HostDeps, "adopt" | "parentPid"> = {}) {
   const calls: Options[] = [];
   const query: QueryFn = ({ prompt, options }) => {
     const n = calls.push(options) - 1;
@@ -49,6 +50,7 @@ function host(script: Script, timing: { exitGraceMs?: number; messageWaitMs?: nu
     exitGraceMs: timing.exitGraceMs ?? 60_000,
     messageWaitMs: timing.messageWaitMs ?? 60_000,
     handoffWaitMs: timing.handoffWaitMs ?? 60_000,
+    ...more,
   });
   const events = (id: string) => h.transcript(id).lines.filter((l) => l.from === "host").map((l) => (l.message as { event: string }).event);
   return { h, calls, events };
@@ -253,6 +255,71 @@ describe("Resume while the finished agent's process is still exiting (#126)", ()
     await until(() => h.get(a.id).status === "working");
     expect(refusal(() => h.resume(a.id, "x")).message).toContain("still running");
     h.stop(a.id);
+  });
+});
+
+describe("Resume of an exiting agent and a terminal on its session (#335)", () => {
+  // Claude Code's live sessions as ~/.claude/sessions lists them: the agent's own process, still
+  // exiting, is listed under its session too (seen in #327), a child of this server; a terminal's
+  // `claude --resume` on the same session is not.
+  const OWN = 5001;
+  const TERM = 4242;
+  function setup() {
+    let listed: number[] = [];
+    let report = { status: "ok", errors: [] } as unknown as ReadReport;
+    const parents = new Map<number, number>([[OWN, process.pid], [TERM, 1]]);
+    const t = host(async function* (o, n) {
+      yield init();
+      yield result;
+      if (n === 0) await aborted(o);
+    }, {}, {
+      adopt: { liveSessions: () => ({ sessions: listed.map((pid) => ({ sessionId: "sess-1", pid, status: "busy", cwd: "/x" })) as LiveSession[], report }) },
+      parentPid: (pid) => parents.get(pid),
+    });
+    return { ...t, list: (...p: number[]) => (listed = p), setReport: (r: ReadReport) => (report = r), parents };
+  }
+  async function exitingAgent(t: ReturnType<typeof setup>) {
+    const a = t.h.start({ cwd: scratch(), prompt: "go" });
+    await until(() => t.h.get(a.id).status === "done" && t.h.get(a.id).exiting !== undefined);
+    return a.id;
+  }
+
+  test("with only its own exiting process listed, it resumes", async () => {
+    const t = setup();
+    const id = await exitingAgent(t);
+    t.list(OWN);
+    expect(t.h.resume(id, "and this").status).toBe("starting");
+    await until(() => t.calls.length === 2);
+    expect(t.calls[1].resume).toBe("sess-1");
+  });
+
+  test("with a terminal also on its session, it is refused with 409 naming the terminal's pid, and its process is left to exit", async () => {
+    const t = setup();
+    const id = await exitingAgent(t);
+    t.list(OWN, TERM);
+    const e = refusal(() => t.h.resume(id, "and this"));
+    expect(e.status).toBe(409);
+    expect(e.message).toContain(`running in a terminal now (pid ${TERM}, busy)`);
+    expect(t.calls.length).toBe(1);
+    expect(t.h.get(id).exiting).toBeDefined();
+    expect(t.events(id)).not.toContain("resumed");
+  });
+
+  test("a process on its session whose parent cannot be read is not taken for its own", async () => {
+    const t = setup();
+    const id = await exitingAgent(t);
+    t.parents.delete(OWN);
+    t.list(OWN);
+    expect(refusal(() => t.h.resume(id, "and this")).status).toBe(409);
+  });
+
+  test("live sessions that cannot all be read: 503, not a resume", async () => {
+    const t = setup();
+    const id = await exitingAgent(t);
+    t.list(OWN);
+    t.setReport({ status: "partial", errors: ["9.json: bad JSON"] } as unknown as ReadReport);
+    expect(refusal(() => t.h.resume(id, "and this")).status).toBe(503);
+    expect(t.calls.length).toBe(1);
   });
 });
 

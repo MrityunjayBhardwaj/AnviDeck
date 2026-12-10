@@ -58,8 +58,12 @@ function isDirDefault(p: string): boolean {
   }
 }
 
-/** Is `sessionId` running in a terminal now? Unknown (with why) when the live sessions could not all be read. */
-export function liveSession(sessionId: string, read: () => { sessions: LiveSession[]; report: ReadReport } = readLiveSessionsReport): AdoptPlan["live"] {
+/**
+ * Is `sessionId` running in a terminal now? Unknown (with why) when the live sessions could not all
+ * be read. `skip` leaves out processes known not to be a terminal's (#335: an agent's own Claude
+ * Code, still exiting, which registers there under the same session).
+ */
+export function liveSession(sessionId: string, read: () => { sessions: LiveSession[]; report: ReadReport } = readLiveSessionsReport, skip: (pid: number) => boolean = () => false): AdoptPlan["live"] {
   let r: { sessions: LiveSession[]; report: ReadReport };
   try {
     r = read();
@@ -69,7 +73,7 @@ export function liveSession(sessionId: string, read: () => { sessions: LiveSessi
   if (r.report.status === "unreadable" || r.report.status === "partial") {
     return { unknown: `Claude Code's live sessions could not all be read (${r.report.errors.join("; ")})` };
   }
-  const s = r.sessions.find((x) => x.sessionId === sessionId);
+  const s = r.sessions.find((x) => x.sessionId === sessionId && !skip(x.pid));
   return s ? { pid: s.pid, status: s.status } : null;
 }
 
