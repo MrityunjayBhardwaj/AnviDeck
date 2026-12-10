@@ -31,6 +31,7 @@ import { createRunOptionsPicker, type RunOptionsPicker } from "../shell/run-opti
 import { runOptionsLine } from "../../shared/agent-run-options";
 import { refusalCall } from "./RefusalCall";
 import { elsewhereText, elsewhereUrl } from "../../shared/agent-elsewhere";
+import { sessionSharedText } from "../../shared/agent-session-shared";
 import { githubAccessInfo, githubAccessLine, type GithubAccess, type GithubAccessInfo, type GithubAccessRead } from "../../shared/github-access";
 import { unfollowedText, type AgentsRead } from "../shell/activity";
 import type { AgentSessionResponse } from "../../shared/agents-screen-types";
@@ -1107,6 +1108,12 @@ function hostCard(a: HostAgent, compact: boolean): HTMLElement {
     card.append(note);
   }
   if (a.reason && !a.running) card.append(el("div", `aw-note ${a.status === "failed" ? "aw-err" : ""}`, a.reason));
+  // Another process on its session (#327): shown while it runs here, from the host's last look.
+  if (a.running && a.sessionShared) {
+    const note = el("div", "unread" in a.sessionShared ? "aw-note aw-warn" : "aw-err", sessionSharedText(a.sessionShared));
+    note.dataset.sessionShared = "unread" in a.sessionShared ? "unknown" : a.sessionShared.others.map((o) => o.pid).join(",");
+    card.append(note);
+  }
   card.append(usageBlock(a, out));
   const tasks = tasksBlock(a, out);
   if (tasks) card.append(tasks);

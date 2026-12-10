@@ -23,6 +23,7 @@ import type { AgentTask, McpReading, TaskHold } from "../../shared/agent-tasks";
 import { modeLine } from "../../shared/agent-modes";
 import type { CliRecord, HookLogRow, MeterRow } from "../../shared/agents-screen-types";
 import { messagesIn, type DeliveryState } from "../../shared/agent-messages";
+import type { SessionShared } from "../../shared/agent-session-shared";
 
 export interface TLine {
   at: string | null;
@@ -375,6 +376,9 @@ export function buildTimeline(input: TimelineInput): Timeline {
         const answer = ev === "permission-withdrawn" ? "withdrawn" : str(m.behavior) === "allow" ? "allow" : "deny";
         if (t?.permission) Object.assign(t.permission, { answer, message: str(m.message) || undefined, reason: str(m.reason) || undefined });
         else items.push({ kind: "event", at: l.at, text: `permission ${answer}${m.reason ? ` (${str(m.reason)})` : ""}`, tone: answer === "allow" ? "ok" : "warn" });
+      } else if (ev === "session-shared" || ev === "session-shared-ended") {
+        // Another process on its session (#327): when it was found and when it ended.
+        items.push({ kind: "event", at: l.at, text: ev === "session-shared" ? `another process (pid ${m.pid}, ${str(m.status)}) also runs its session, such as \`claude --resume\` in a terminal` : `the other process on its session (pid ${m.pid}) has ended`, tone: ev === "session-shared" ? "warn" : "info" });
       } else if (ev === "stopped" || ev === "failed") {
         items.push({ kind: "event", at: l.at, text: `${ev}: ${str(m.reason)}`, tone: ev === "failed" ? "bad" : "info" });
       }
@@ -670,6 +674,8 @@ export interface HostAgent {
   hold?: TaskHold;
   /** Its MCP servers' state, as its session last reported it (#313). */
   mcp?: McpReading;
+  /** Another process also runs its Claude Code session (#327), or why that could not be looked at. */
+  sessionShared?: SessionShared;
   pendingPermissions: { requestId: string; toolName: string; input: Record<string, unknown>; askedAt: string; decisionReason?: string; blockedPath?: string; toolUseId?: string; subagent?: { id: string; type?: string; description?: string } }[];
 }
 
