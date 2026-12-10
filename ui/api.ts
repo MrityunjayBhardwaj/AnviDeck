@@ -1,7 +1,7 @@
 import type { ProjectSummary, ProjectState, MemoryEntry, TimelinePoint, HookLogSession, CrossProjectData, RoutingArchitecture, BrainFlowEvent, GitHubTrace, LiveSession, EntryDates, EntryDatesRead } from "../shared/types";
 
 import type { HomeResponse } from "../shared/home-types";
-import type { AgentsRead, StripAgent } from "./shell/activity";
+import { listRead, type AgentsRead, type StripAgent } from "./shell/activity";
 
 const BASE = "/api";
 
@@ -58,8 +58,7 @@ async function agentsRead(): Promise<AgentsRead> {
   }
   const body = (await res.json().catch(() => null)) as { agents?: StripAgent[]; error?: string; registryUnread?: string } | null;
   if (res.ok && body && Array.isArray(body.agents)) {
-    // Only this server's own agents are listed then; other servers' are not followed (#297).
-    return { state: "ok", agents: body.agents, ...(body.registryUnread ? { unfollowed: { reason: body.registryUnread } } : {}) };
+    return listRead({ agents: body.agents, ...(body.registryUnread ? { registryUnread: body.registryUnread } : {}) });
   }
   if (res.status === 503 && body?.error) return { state: "off", reason: body.error };
   return { state: "failed", reason: `${res.status} ${body?.error ?? (res.statusText || "no readable answer")}` };

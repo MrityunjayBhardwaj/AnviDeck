@@ -4,7 +4,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { OLDER_VIEWS, PROJECT_TABS, RAIL, SCREENS, hashFor, parseRoute, screen, type ScreenId } from "../ui/shell/routes";
-import { activityCounts, activityText, activityTitle, keepUnfollowed, unfollowedText, type StripAgent } from "../ui/shell/activity";
+import { activityCounts, activityText, activityTitle, keepUnfollowed, listRead, unfollowedText, type StripAgent } from "../ui/shell/activity";
 import { api } from "../ui/api";
 import { GUARDS, guardsLabel } from "../ui/shell/guards";
 import { filterEntries, fuzzyScore, initialSelection, paletteEntries, screenHash, type PaletteInput } from "../ui/shell/palette-model";
@@ -174,6 +174,44 @@ describe("activity strip", () => {
     expect(fn).toMatch(/w\.unread === null\) \{[^}]*loadAgents\(\)/);
     // Merged with the list as it is once the read answers: a slow read must not undo what arrived meanwhile.
     expect(app).toMatch(/const read = await api\.agentsRead\(\);\s*hostAgents = keepUnfollowed\(hostAgents, read\);/);
+  });
+});
+
+describe("/agent-host follows the registry watch too (#315)", () => {
+  const page = () => readFileSync(new URL("../ui/agent-host.ts", import.meta.url), "utf8");
+
+  test("a list read with registryUnread reads as not followed; without it, as followed", () => {
+    expect(listRead({ agents: [{ id: "a" }], registryUnread: "the agent registry could not be read: x" }))
+      .toEqual({ state: "ok", agents: [{ id: "a" }], unfollowed: { reason: "the agent registry could not be read: x" } });
+    expect(listRead({ agents: [{ id: "a" }] })).toEqual({ state: "ok", agents: [{ id: "a" }] });
+  });
+
+  test("keepUnfollowed keeps the page's own agent shape, fields included", () => {
+    type Row = { id: string; prompt: string };
+    const prev = { state: "ok" as const, agents: [{ id: "t", prompt: "theirs" }] as Row[] };
+    const r = keepUnfollowed<Row>(prev, listRead<Row>({ agents: [{ id: "m", prompt: "mine" }], registryUnread: "x" }));
+    expect(r.state === "ok" && r.agents).toEqual([{ id: "m", prompt: "mine" }, { id: "t", prompt: "theirs" }]);
+  });
+
+  test("its list read keeps other servers' rows when it could list only its own, merged once the read answers", () => {
+    const src = page();
+    const fn = src.slice(src.indexOf("async function refresh("), src.indexOf("function connect("));
+    expect(fn).toMatch(/const o = \(await call\("GET", "\/"\)\) as Overview;[\s\S]*const read = keepUnfollowed<Agent>\(prev, listRead\(o\)\);/);
+    expect(fn).toMatch(/unfollowed = read\.unfollowed;\s*agents\.clear\(\);\s*for \(const a of read\.agents\)/);
+  });
+
+  test("it handles the agents-watch push: marks the rows, and reads the list again once followed", () => {
+    const src = page();
+    const ws = src.slice(src.indexOf('m.type === "agents-watch"'), src.indexOf("// After a reconnect"));
+    expect(ws).toMatch(/w\.unread === null\) void refresh\(\)/);
+    expect(ws).toMatch(/unfollowed = \{ reason: w\.unread, \.\.\.\(w\.since \? \{ since: w\.since \} : \{\}\) \};\s*renderList\(\);/);
+  });
+
+  test("it marks the header and each row that may be stale with the Agents screen's own wording", () => {
+    const src = page();
+    expect(src).toMatch(/const stale = unfollowed && mayBeStale\(a\)\s*\? el\("div", \{ class: "err", "data-stale": "" \}, `This row may be out of date: \$\{unfollowedText\(unfollowed\)\}\.`\)/);
+    expect(src).toContain('el("td", {}, a.id, stale)');
+    expect(src).toMatch(/unfollowed \? \[el\("div", \{ class: "err", id: "unfollowed" \}, `Now: \$\{unfollowedText\(unfollowed\)\}\./);
   });
 });
 
