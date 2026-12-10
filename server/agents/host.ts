@@ -26,6 +26,7 @@ import { checkMode, checkModeChange, DEFAULT_MODE, FULL_ACCESS_CONFIRM, fullAcce
 import { githubAccessInfo, unavailable, type GithubAccess, type GithubAccessRead } from "../../shared/github-access";
 import { emptyGhConfigDir, readGithubAccess, withGithubAccess } from "./github-access";
 import type { CheckpointStore } from "./checkpoints";
+import type { PendingRewind } from "../../shared/checkpoint-types";
 import { checkRunOptions, EFFORTS, readModels, type ModelList, type RunOptions } from "../../shared/agent-run-options";
 
 export type { PendingPermission };
@@ -159,6 +160,14 @@ interface Live {
   turnOpen: boolean;
   /** How many turns this run has started; a checkpoint compares it to see if the next began meanwhile. */
   turnsStarted: number;
+  /**
+   * The uuid of the last message of the agent's own conversation Claude Code sent (an assistant
+   * message, or a user message such as a tool result; a subagent's are left out): an entry of the
+   * session's transcript, where Rewind to here can resume it from (#310).
+   */
+  chainAt?: string;
+  /** This run was resumed from a rewind (#310); it is cleared from the record once Claude Code starts. */
+  rewinding?: PendingRewind;
   /**
    * The subagents this run has started, by id (#267): from each `task_started` message, and from
    * a subagent's own messages (their `agent_id`, `subagent_type`, `task_description`). A request a
@@ -794,6 +803,47 @@ export class AgentHost {
     if (where) throw new HostError(409, `${elsewhereText(where)}; ${doing} there`, { runsElsewhere: where, status: a.status, ...detail });
   }
 
+  /**
+   * Mark the rewind an agent's next resume goes on from, or clear it with null (#310). Only while
+   * no run of it is alive here or on another server: a session in use is never cut. The mark is
+   * written under the registry's lock and recorded in the agent's log.
+   */
+  setRewind(id: string, rewind: PendingRewind | null): AgentView {
+    if (this.live.has(id)) throw new HostError(409, "its Claude Code is still running; stop it first, a session in use cannot be rewound", { refusal: "busy" });
+    const found = this.find(id);
+    if (!found) throw new HostError(404, `no agent ${id}`);
+    const doing = rewind ? "rewind it" : "cancel its rewind";
+    this.refuseElsewhere(found, doing);
+    if (!rewind && !found.rewind) throw new HostError(409, "no rewind is waiting for its next resume", { refusal: "none" });
+    let rec: AgentRecord;
+    try {
+      rec = this.registry.update((agents) => {
+        const i = agents.findIndex((a) => a.id === id);
+        if (i < 0) throw new HostError(404, `no agent ${id}`);
+        const now = agents[i]!;
+        this.refuseElsewhere(now, doing);
+        const next: AgentRecord = { ...now, updatedAt: new Date().toISOString() };
+        if (rewind) next.rewind = rewind;
+        else delete next.rewind;
+        const all = [...agents];
+        all[i] = next;
+        return { agents: all, out: next };
+      }, PERSIST_WAIT_MS);
+    } catch (e) {
+      if (e instanceof HostError) throw e;
+      if (e instanceof RegistryLockedError) throw new HostError(503, `${e.message}; nothing was changed, try again in a moment`);
+      throw new HostError(503, `the agent registry could not be written, so nothing was changed: ${(e as Error).message}`);
+    }
+    this.agents.set(id, rec);
+    const lines = this.registry.readTranscript(id).lines;
+    this.seq.set(id, Math.max(this.seq.get(id) ?? 0, lines.length ? lines[lines.length - 1]!.seq : 0));
+    this.record(id, "host", rewind
+      ? { event: "rewound", to: rewind.n, sessionId: rewind.sessionId, at: rewind.at, files: rewind.files }
+      : { event: "rewind-cancelled", to: found.rewind!.n });
+    this.emitFn({ type: "agent", data: this.view(rec) });
+    return this.view(rec);
+  }
+
   transcript(id: string) {
     this.get(id);
     return this.registry.readTranscript(id);
@@ -1045,7 +1095,7 @@ export class AgentHost {
     run.messageCount = Math.max(run.messageCount, lines.length ? lines[lines.length - 1].seq : 0);
     this.seq.set(id, Math.max(run.messageCount, this.seq.get(id) ?? 0));
     if (!exiting) {
-      this.launch(run, prompt, claude, run.sessionId, github, images);
+      this.launch(run, prompt, claude, run.sessionId, github, images, false, run.rewind);
       return this.view(run);
     }
     // Two Claude Code processes never run one session at once: the old one is ended, and the
@@ -1065,7 +1115,7 @@ export class AgentHost {
     exiting.timers.add(timer);
     exiting.handoff = () => {
       clearTimeout(timer);
-      this.launch(final, prompt, claude, final.sessionId, github, images);
+      this.launch(final, prompt, claude, final.sessionId, github, images, false, final.rewind);
     };
     this.cutOff(id, exiting, "resumed while its Claude Code was still exiting after its result; AnviDeck ended it so the resume can start");
     this.changed(final);
@@ -1489,7 +1539,7 @@ export class AgentHost {
     return { ...a, running: true, pendingPermissions, ...(live.interrupted ? { interrupted: live.interrupted } : {}), ...(live.interrupting ? { interrupting: live.interrupting } : {}), ...tasks, ...hold, ...shared };
   }
 
-  private launch(rec: AgentRecord, prompt: string, claude: ClaudeBinary, resumeId: string | undefined, github: GithubAccess, images: CheckedImage[] = [], fork = false): void {
+  private launch(rec: AgentRecord, prompt: string, claude: ClaudeBinary, resumeId: string | undefined, github: GithubAccess, images: CheckedImage[] = [], fork = false, rewind?: PendingRewind): void {
     const login = this.envFn();
     const stripped = login.stripped;
     const { env, removed } = withGithubAccess(login.env, github, this.ghConfigDir(rec.id));
@@ -1507,6 +1557,7 @@ export class AgentHost {
       undelivered: new Set(),
       turnOpen: true,
       turnsStarted: 1,
+      ...(rewind ? { rewinding: rewind } : {}),
       subagents: new Map(),
       tasks: new Map(),
       bashCommands: new Map(),
@@ -1531,6 +1582,8 @@ export class AgentHost {
       // An agent carried on from a terminal session starts here, naming that session (#311).
       event: resumeId && !(rec.from && rec.runs === 1) ? "resumed" : "started",
       ...(rec.from && rec.runs === 1 ? { from: rec.from } : {}),
+      // Resumed from a rewind (#310): where the conversation was cut, so the log shows it.
+      ...(rewind ? { rewoundTo: { n: rewind.n, sessionId: rewind.sessionId, at: rewind.at, files: rewind.files } } : {}),
       prompt,
       ...(images.length ? { images: images.map((i) => i.ref) } : {}),
       mode,
@@ -1550,9 +1603,12 @@ export class AgentHost {
       pathToClaudeCodeExecutable: claude.path,
       env,
       abortController: abort,
-      resume: resumeId,
+      // A rewind (#310) resumes the session it names, up to the end of its turn, as a new session.
+      resume: rewind ? rewind.sessionId : resumeId,
+      ...(rewind ? { resumeSessionAt: rewind.at } : {}),
       // Fork here (#311): a new session from the terminal session's transcript; that one is left as it was.
-      ...(fork ? { forkSession: true } : {}),
+      // A rewind forks too, so the session the agent had is kept whole.
+      ...(fork || rewind ? { forkSession: true } : {}),
       // Always said, never left to the folder's settings, so the agent runs in the mode shown (#249).
       permissionMode: mode,
       // Only what was asked for (#305): absent, Claude Code uses its own default.
@@ -1671,12 +1727,15 @@ export class AgentHost {
   }
 
   /** A turn ended: take its checkpoint (#248), noting if the next turn began before it was done. */
-  private checkpointTurn(rec: AgentRecord, live: Live, when: "after-turn" | "run-ended"): void {
+  private checkpointTurn(rec: AgentRecord, live: Live, when: "after-turn" | "run-ended", clean = false): void {
     const store = this.checkpoints;
     if (!store || !live.turnOpen) return;
     live.turnOpen = false;
     const started = live.turnsStarted;
-    void store.capture(rec.id, rec.cwd, { when, run: rec.runs, ...(when === "run-ended" && rec.reason ? { reason: rec.reason } : {}) }, () =>
+    // Where the conversation stands now (#310): only a turn that ended with a successful result. One
+    // cut off mid-run, interrupted or failed may end on a tool call with no result, and is no place to resume from.
+    const conversation = clean && rec.sessionId && live.chainAt ? { conversation: { sessionId: rec.sessionId, at: live.chainAt } } : {};
+    void store.capture(rec.id, rec.cwd, { when, run: rec.runs, ...(when === "run-ended" && rec.reason ? { reason: rec.reason } : {}), ...conversation }, () =>
       live.turnsStarted !== started ? { mayIncludeNext: true } : {},
     );
   }
@@ -1697,6 +1756,7 @@ export class AgentHost {
 
   /** What each SDK message means for the agent's status. */
   private ingest(rec: AgentRecord, live: Live, m: SDKMessage): void {
+    if ((m.type === "assistant" || m.type === "user") && !m.parent_tool_use_id && typeof m.uuid === "string") live.chainAt = m.uuid;
     if (live.undelivered.size) this.noteDelivery(rec, live, m);
     if (this.noteSubagent(live, m) && live.pending.size) this.changed(rec);
     // A finished agent's background task ended and Claude Code takes a turn to report it (#312):
@@ -1706,6 +1766,8 @@ export class AgentHost {
     if (m.type === "system" && m.subtype === "init") {
       live.sawInit = true;
       rec.sessionId = m.session_id;
+      // The rewind has been taken (#310): this run goes on from it, in its own session.
+      if (live.rewinding && rec.rewind?.setAt === live.rewinding.setAt) rec.rewind = undefined;
       rec.apiKeySource = m.apiKeySource;
       rec.claudeCodeVersion = m.claude_code_version;
       rec.model = m.model;
@@ -1802,7 +1864,7 @@ export class AgentHost {
         const detail = m.subtype === "success" ? m.result : (m.errors ?? []).join("; ");
         live.turnOver = { status: "failed", reason: `Claude Code reported ${m.subtype}${detail ? `: ${String(detail).slice(0, 300)}` : ""}` };
       }
-      this.checkpointTurn(rec, live, "after-turn");
+      this.checkpointTurn(rec, live, "after-turn", live.turnOver.status === "done");
       if (!this.maybeEndTurn(rec, live)) {
         if (live.undelivered.size) this.waitForMessages(rec, live);
         this.changed(rec);

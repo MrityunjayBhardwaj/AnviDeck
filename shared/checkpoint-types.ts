@@ -67,6 +67,13 @@ export interface CheckpointEntry {
   reason?: string;
   /** For after-undo: the checkpoint the folder was put back to. */
   undoTo?: number;
+  /**
+   * For after-turn: where the conversation stood when the turn ended (#310), so Rewind to here can
+   * resume the session from that point. `at` is the uuid of the turn's last message Claude Code
+   * sent (an entry of the session's own transcript). Absent on turns recorded before #310 and when
+   * Claude Code had sent no message yet.
+   */
+  conversation?: { sessionId: string; at: string };
 }
 
 export interface CheckpointFailedEntry {
@@ -143,6 +150,27 @@ export interface UndoAnswer {
   after: number;
   to: number;
   changeCount: number;
+}
+
+/**
+ * A rewind waiting for the agent's next resume (#310): that resume goes on from the end of turn
+ * `n`, in a new session forked from `sessionId` at message `at`; the session it had is kept as it was.
+ */
+export interface PendingRewind {
+  n: number;
+  sessionId: string;
+  at: string;
+  /** The files were put back to the same checkpoint in the same step. */
+  files: boolean;
+  setAt: string;
+}
+
+/** POST /api/agents/:id/checkpoints/:n/rewind */
+export interface RewindAnswer {
+  agentId: string;
+  rewind: PendingRewind;
+  /** What putting the files back did, when that was asked for. */
+  undo: UndoAnswer | null;
 }
 
 const imagesWord = (n: number) => `${n} image${n === 1 ? "" : "s"}`;

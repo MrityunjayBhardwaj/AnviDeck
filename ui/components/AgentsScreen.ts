@@ -37,7 +37,7 @@ import { unfollowedText, type AgentsRead } from "../shell/activity";
 import type { AgentSessionResponse } from "../../shared/agents-screen-types";
 import type { ReplaySessionsResponse } from "../../shared/replay-types";
 import type { AskingAgent } from "../../shared/permission-requests";
-import type { CheckpointEntry, CheckpointsAnswer, FileChange, TurnRecordLine, UndoAnswer, UndoPlan } from "../../shared/checkpoint-types";
+import type { CheckpointEntry, CheckpointsAnswer, FileChange, RewindAnswer, TurnRecordLine, UndoAnswer, UndoPlan } from "../../shared/checkpoint-types";
 import { clearedText, clearOffer, keptText } from "../../shared/checkpoint-types";
 import {
   agentLabel,
@@ -129,7 +129,7 @@ const S = {
   /** The linked checkpoint already brought into view (agent#n), so a repaint does not scroll again. */
   shownTurn: null as string | null,
   /** An open Undo preview by agent id: the checkpoint, what it would discard, and what came of pressing. */
-  undo: new Map<string, { n: number; plan: Load<UndoPlan>; said?: { ok: boolean; text: string } }>(),
+  undo: new Map<string, { n: number; plan: Load<UndoPlan>; said?: { ok: boolean; text: string }; rewind?: boolean }>(),
   /** A running agent's slash commands (#309), read when "/" is typed in its message box. */
   commands: new Map<string, Load<CommandsAnswer>>(),
   /** Clear on the Turns card, by agent id: armed, sending, or what it answered (#329). */
@@ -844,7 +844,9 @@ function controls(a: HostAgent, out: HTMLElement): HTMLElement {
     }
     const resume = held(el("button", "aw-btn sm", "Resume"), key);
     resume.dataset.act = "resume";
-    resume.title = "Resume its session; the message box's text, if any, is the prompt (else \"Continue.\")";
+    resume.title = a.rewind
+      ? `Resume from the rewind to checkpoint #${a.rewind.n}, as a new session; the message box's text, if any, is the prompt (else "Continue.")`
+      : "Resume its session; the message box's text, if any, is the prompt (else \"Continue.\")";
     // The model and effort it resumes on (#305): what it had, unless chosen again here.
     let picker = resumePickers.get(a.id);
     if (!picker) {
@@ -1114,6 +1116,12 @@ function hostCard(a: HostAgent, compact: boolean): HTMLElement {
     note.dataset.sessionShared = "unread" in a.sessionShared ? "unknown" : a.sessionShared.others.map((o) => o.pid).join(",");
     card.append(note);
   }
+  // Rewind to here (#310): what its next resume goes on from, until that resume starts.
+  if (a.rewind && !a.running) {
+    const note = el("div", "aw-note aw-warn", rewindWaitingText(a.rewind));
+    note.dataset.rewind = String(a.rewind.n);
+    card.append(note);
+  }
   card.append(usageBlock(a, out));
   const tasks = tasksBlock(a, out);
   if (tasks) card.append(tasks);
@@ -1351,7 +1359,7 @@ function undoLabel(r: CheckpointEntry, latest: boolean): string {
 }
 
 /** What one checkpoint says: when it was taken and what changed since the one before. */
-function turnRow(a: HostAgent, r: TurnRecordLine, undoable: Set<number>, canUndo: boolean, latest: number): HTMLElement {
+function turnRow(a: HostAgent, r: TurnRecordLine, undoable: Set<number>, canUndo: boolean, latest: number, canRewind: boolean): HTMLElement {
   if (r.kind === "cleared") return el("div", "aw-turn aw-note", `${hhmm(r.at)} · ${clearedText(r)}`);
   if (r.kind === "checkpoint-failed") return el("div", "aw-turn aw-err", `${hhmm(r.at)} · no checkpoint (${WHEN[r.when]}, run ${r.run}): ${r.reason}`);
   const row = el("div", "aw-turn");
@@ -1365,6 +1373,16 @@ function turnRow(a: HostAgent, r: TurnRecordLine, undoable: Set<number>, canUndo
     b.dataset.to = String(r.n - 1);
     b.title = `Puts the folder back to checkpoint #${r.n - 1}. Shows what would be discarded first; nothing changes until you press again`;
     b.onclick = () => openUndo(a.id, r.n - 1);
+    head.append(el("span", "r", b));
+  }
+  // The end of a turn marks a point in the conversation (#310): its next resume can go on from here.
+  if (canRewind && r.when === "after-turn" && r.conversation) {
+    const b = el("button", "aw-btn sm", a.rewind?.n === r.n ? "Rewound here" : "Rewind to here…");
+    b.dataset.act = "rewind-preview";
+    b.dataset.to = String(r.n);
+    b.disabled = a.rewind?.n === r.n;
+    b.title = "Its next resume goes on from the end of this turn, as a new session; you choose whether the files go back too. Nothing changes until you press again";
+    b.onclick = () => openUndo(a.id, r.n, true);
     head.append(el("span", "r", b));
   }
   row.append(head);
@@ -1383,8 +1401,8 @@ function turnRow(a: HostAgent, r: TurnRecordLine, undoable: Set<number>, canUndo
   return row;
 }
 
-function openUndo(id: string, n: number): void {
-  S.undo.set(id, { n, plan: { state: "loading" } });
+function openUndo(id: string, n: number, rewind = false): void {
+  S.undo.set(id, { n, plan: { state: "loading" }, ...(rewind ? { rewind } : {}) });
   paint();
   getJson<UndoPlan>(`/api/agents/${encodeURIComponent(id)}/checkpoints/${n}/undo`).then(
     (p) => {
@@ -1401,6 +1419,7 @@ function openUndo(id: string, n: number): void {
 function undoPanel(a: HostAgent): HTMLElement | null {
   const u = S.undo.get(a.id);
   if (!u) return null;
+  if (u.rewind) return rewindPanel(a, u);
   const box = el("div", "aw-undo");
   box.id = "aw-undo";
   const close = el("button", "aw-btn sm", "Close");
@@ -1440,6 +1459,74 @@ function undoPanel(a: HostAgent): HTMLElement | null {
   return box;
 }
 
+/** What Cancel the rewind answered when refused, by agent: kept across redraws (#331). */
+const rewindSaid = new Map<string, string>();
+
+/** What the card says while a rewind waits for the next resume (#310). */
+function rewindWaitingText(r: NonNullable<HostAgent["rewind"]>): string {
+  return `Rewound to checkpoint #${r.n}${r.files ? ", with its files put back" : "; its files were left as they are"}. Resume goes on from the end of that turn, as a new session: what it said and did after that turn is not in its conversation (its current session keeps it).`;
+}
+
+/**
+ * Rewind to here (#310): the conversation goes back to the end of turn `n` for the next resume.
+ * The files can go back to the same checkpoint in the same press, through Undo's preview and
+ * refusals; when Undo is not offered, the conversation alone can still be rewound.
+ */
+function rewindPanel(a: HostAgent, u: NonNullable<ReturnType<typeof S.undo.get>>): HTMLElement {
+  const box = el("div", "aw-undo");
+  box.id = "aw-undo";
+  box.dataset.rewind = String(u.n);
+  const close = el("button", "aw-btn sm", "Close");
+  close.onclick = () => {
+    S.undo.delete(a.id);
+    paint();
+  };
+  box.append(el("div", "aw-turn-head", el("b", "", `Rewind to the end of turn #${u.n}`), el("span", "r", close)));
+  if (u.said) box.append(el("div", u.said.ok ? "aw-ok" : "aw-err", u.said.text));
+  if (u.said?.ok) return box;
+  box.append(el("div", "aw-note", "Its next resume goes on from the end of this turn, as a new session forked from that point: what it said and did after it is not in its conversation. The session it has now is kept as it was. Nothing runs until you resume it."));
+  const t = S.turns.get(a.id)?.load;
+  const cp = t?.state === "ok" ? t.data.records.find((r): r is CheckpointEntry => r.kind === "checkpoint" && r.n === u.n) : undefined;
+  if (cp?.mayIncludeNext) box.append(el("div", "aw-warn", "This turn's snapshot may include the start of the next turn (a message started it before the snapshot was done): putting the files back may keep some of that turn's changes, while the conversation goes back to before it."));
+  const send = async (b: HTMLButtonElement, body: Record<string, unknown>) => {
+    b.disabled = true;
+    try {
+      const r = await write<RewindAnswer>("POST", `/api/agents/${encodeURIComponent(a.id)}/checkpoints/${u.n}/rewind`, body);
+      u.said = { ok: true, text: r.undo
+        ? `Done: rewound to #${r.rewind.n}, and the folder is as it was then. Checkpoint #${r.undo.before} keeps what it was just before, so the files can be undone back. Resume to go on from there.`
+        : `Done: rewound to #${r.rewind.n}; the files are as they were. Resume to go on from there.` };
+    } catch (e) {
+      u.said = { ok: false, text: `Rewind refused: ${(e as Error).message}` };
+      b.disabled = false;
+    }
+    loadTurns(a.id, S.turns.get(a.id)?.key ?? "");
+  };
+  const only = el("button", "aw-btn", "Rewind the conversation only");
+  only.dataset.act = "rewind-conversation";
+  only.title = "The files stay as they are now";
+  only.onclick = () => void send(only, { files: false });
+  if (u.plan.state === "loading") {
+    box.append(el("div", "aw-note", "reading the folder as it is now…"), el("div", "", only));
+    return box;
+  }
+  if (u.plan.state === "error") {
+    box.append(el("div", "aw-note", `Putting the files back too is not offered: ${u.plan.error}`), el("div", "", only));
+    return box;
+  }
+  const p = u.plan.data;
+  if (!p.discardedCount) box.append(el("div", "aw-note", "The folder is already as it was at the end of this turn: the files need nothing."));
+  else box.append(changesBlock(p.discarded, p.discardedCount, `changed since checkpoint #${p.to}, by the agent or anyone else: putting the files back discards these changes`));
+  for (const w of p.warnings ?? []) box.append(el("div", "aw-warn", w));
+  const then = p.head.then, now = p.head.now;
+  if (then && now && then.sha !== now.sha)
+    box.append(el("div", "aw-warn", `The branch has moved since (${then.sha.slice(0, 7)} → ${now.sha.slice(0, 7)}${now.branch ? ` on ${now.branch}` : ""}). Files go back, never the branch: its commits stay.`));
+  const both = el("button", "aw-btn bad", p.discardedCount ? `Rewind and discard ${p.discardedCount} change${p.discardedCount === 1 ? "" : "s"}` : "Rewind (files already match)");
+  both.dataset.act = "rewind-files";
+  both.onclick = () => void send(both, { files: true, current: p.current });
+  box.append(el("div", "", both, " ", only));
+  return box;
+}
+
 function turnsCard(a: HostAgent): HTMLElement {
   const c = el("div", "aw-card");
   c.id = "aw-turns";
@@ -1462,12 +1549,30 @@ function turnsCard(a: HostAgent): HTMLElement {
       : d.undo.ok ? "Undo puts the whole folder back to a checkpoint; it shows what it would discard first."
       : `Undo is not offered now: ${d.undo.why}`));
   }
+  if (a.rewind && !a.running) {
+    const key = `${a.id}:rewind-cancel`;
+    const cancel = el("button", "aw-btn sm", S.busy.has(key) ? "Cancelling…" : "Cancel the rewind");
+    cancel.dataset.act = "rewind-cancel";
+    cancel.disabled = S.busy.has(key);
+    cancel.onclick = () =>
+      void S.busy.once(key, async () => {
+        try {
+          await write("POST", `/api/agents/${encodeURIComponent(a.id)}/rewind/cancel`);
+          rewindSaid.delete(a.id);
+        } catch (e) {
+          rewindSaid.set(a.id, `Cancel refused: ${(e as Error).message}`);
+        }
+      }, paint);
+    const said = rewindSaid.get(a.id);
+    c.append(el("div", "aw-warn", rewindWaitingText(a.rewind)), el("div", "", cancel, said ? el("span", "aw-err", ` ${said}`) : ""));
+  }
   const panel = undoPanel(a);
   if (panel) c.append(panel);
   const undoable = new Set(d.undoable);
   const list = el("div", "aw-turns");
   const latest = Math.max(0, ...d.records.map((r) => (r.kind === "checkpoint" ? r.n : 0)));
-  for (const r of [...d.records].reverse()) list.append(turnRow(a, r, undoable, d.undo.ok, latest));
+  const canRewind = !a.running && !a.runsElsewhere && !!a.sessionId;
+  for (const r of [...d.records].reverse()) list.append(turnRow(a, r, undoable, d.undo.ok, latest, canRewind));
   c.append(list);
   // A link to one checkpoint (#275, from Changes): mark its row, and bring it into view once.
   const want = S.deps?.route.agent === a.id ? S.deps.route.turn : undefined;

@@ -255,6 +255,8 @@ export function agentRoutes(
   r.get("/:id/checkpoints/:n/undo", async (c) => c.json(await turns.plan(c.req.param("id"), c.req.param("n"))));
   r.post("/:id/checkpoints/:n/undo", async (c) => c.json(await turns.undo(c.req.param("id"), c.req.param("n"), await body(c))));
   r.post("/:id/checkpoints/clear", async (c) => c.json(await turns.clear(c.req.param("id"))));
+  r.post("/:id/checkpoints/:n/rewind", async (c) => c.json(await turns.rewind(c.req.param("id"), c.req.param("n"), await body(c))));
+  r.post("/:id/rewind/cancel", (c) => c.json(turns.cancelRewind(c.req.param("id"))));
 
   return r;
 }
