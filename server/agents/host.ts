@@ -1,4 +1,5 @@
 import { randomUUID, type UUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { liveTaskSet, mcpServers, type AgentTask, type McpReading, type TaskHold } from "../../shared/agent-tasks";
 import { agentCommands, compaction, contextReading, contextUnread, planUnread, planUsage, turnTokens, type AgentCommand, type ContextReading, type PlanUsage } from "../../shared/agent-usage";
 import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
@@ -15,6 +16,9 @@ import { explainStartFailure, loginOnlyEnv, resolveClaude, type AgentEnv, type C
 import { messagesIn, parseMessageRequest, renderForAgent, type SentMessage } from "../../shared/agent-messages";
 import { checkImages, imageBlocks, ImageStore, type CheckedImage } from "./images";
 import { AdoptRefusal, liveSession, planAdopt, type AdoptDeps } from "./adopt";
+import { readLiveSessionsReport } from "../readers/sessions";
+import type { LiveSession } from "../../shared/types";
+import type { SessionShared } from "../../shared/agent-session-shared";
 import type { AdoptPlan } from "../../shared/agent-adopt";
 import { checkAnswers, parsePermissionAnswer, PLAN_TOOL, QUESTION_TOOL, readQuestions, type PendingPermission } from "../../shared/permission-requests";
 import { elsewhereText, type RunsElsewhere } from "../../shared/agent-elsewhere";
@@ -211,6 +215,10 @@ interface Live {
   modelChanging?: boolean;
   /** The model list was asked of this run once (#305). */
   askedModels?: boolean;
+  /** Another process runs its session too (#327), as last found; absent while none does. */
+  shared?: SessionShared;
+  /** The other processes the last look that could read found (#327): its transcript records each one's arrival and end. */
+  sharedPids?: Set<number>;
   /** While a move to another mode is on its way to Claude Code: the mode it is leaving, which still passes the safety check. */
   modeAllowance?: AgentMode;
   /** Timers of this run (exit grace, message wait), cleared when it ends. */
@@ -250,6 +258,12 @@ export type AgentView = AgentRecord & {
   tasks?: AgentTask[];
   /** Its turn is over and background tasks keep its session open (#312). */
   hold?: TaskHold;
+  /**
+   * Another process runs its Claude Code session too (#327), such as `claude --resume` in a
+   * terminal: the two can write over each other's turns, and AnviDeck cannot stop the other one.
+   * `unread`: Claude Code's live sessions could not all be read, so whether one does is not known.
+   */
+  sessionShared?: SessionShared;
 };
 
 export interface HostDeps {
@@ -279,6 +293,11 @@ export interface HostDeps {
   checkpoints?: CheckpointStore | null;
   /** Finding a terminal session and whether it runs now (#311). Default: ~/.claude/projects and ~/.claude/sessions. */
   adopt?: AdoptDeps;
+  /**
+   * The parent of a process (#327): a live session on an agent's session whose process this
+   * server started is the agent's own. Default: asks `ps`. Undefined when it cannot be read.
+   */
+  parentPid?: (pid: number) => number | undefined;
   /** EXIT_GRACE_MS, MESSAGE_WAIT_MS, HANDOFF_WAIT_MS (tests shorten them). */
   exitGraceMs?: number;
   messageWaitMs?: number;
@@ -361,6 +380,9 @@ export class AgentHost {
   /** Images sent to agents (#308), in AnviDeck's own folder beside the registry. */
   readonly images: ImageStore;
   private readonly adoptDeps: AdoptDeps;
+  private readonly parentPid: (pid: number) => number | undefined;
+  /** Processes found to be this server's own children (#327), kept while they stay in the live sessions. */
+  private readonly ownPids = new Set<number>();
   /** Agents an Undo is putting back right now (#248), with what: no resume or start in their folder until it is done. */
   private readonly holds = new Map<string, { cwd: string; what: string }>();
   /** Agents this host does not run, as last pushed to the pages, and how far their transcript was read (#223). */
@@ -375,6 +397,7 @@ export class AgentHost {
     this.registry = deps.registry ?? new AgentRegistry();
     this.images = new ImageStore(this.registry.dir);
     this.adoptDeps = deps.adopt ?? {};
+    this.parentPid = deps.parentPid ?? parentPidOf;
     this.queryFn = deps.query;
     this.resolve = deps.resolveClaude ?? (() => resolveClaude());
     this.envFn = deps.env ?? (() => loginOnlyEnv());
@@ -606,7 +629,10 @@ export class AgentHost {
   watchOthers(ms: number = WATCH_MS): void {
     if (this.watchTimer) return;
     this.pollOthers();
-    this.watchTimer = setInterval(() => this.pollOthers(), ms);
+    this.watchTimer = setInterval(() => {
+      this.pollOthers();
+      this.checkSessions();
+    }, ms);
     this.watchTimer.unref?.();
   }
 
@@ -1457,8 +1483,9 @@ export class AgentHost {
       const endsBy = new Date(Date.parse(live.exitingSince!) + this.exitGraceMs).toISOString();
       return { ...a, running: true, pendingPermissions, exiting: { since: live.exitingSince!, endsBy }, ...tasks };
     }
+    const shared = live.shared ? { sessionShared: live.shared } : {};
     const hold = live.hold ? { hold: { since: live.hold.since, ...(live.hold.endsBy ? { endsBy: live.hold.endsBy } : {}), ...(live.hold.kept ? { kept: live.hold.kept } : {}) } } : {};
-    return { ...a, running: true, pendingPermissions, ...(live.interrupted ? { interrupted: live.interrupted } : {}), ...(live.interrupting ? { interrupting: live.interrupting } : {}), ...tasks, ...hold };
+    return { ...a, running: true, pendingPermissions, ...(live.interrupted ? { interrupted: live.interrupted } : {}), ...(live.interrupting ? { interrupting: live.interrupting } : {}), ...tasks, ...hold, ...shared };
   }
 
   private launch(rec: AgentRecord, prompt: string, claude: ClaudeBinary, resumeId: string | undefined, github: GithubAccess, images: CheckedImage[] = [], fork = false): void {
@@ -2360,6 +2387,65 @@ export class AgentHost {
     return all.find((a) => a.sessionId === sid)?.id;
   }
 
+  /**
+   * One look at Claude Code's live sessions for the agents this host runs (#327): a process on an
+   * agent's session that this server did not start (a terminal's `claude --resume`, or another
+   * program's) is put on its card, and its arrival and end are recorded in the agent's transcript.
+   * The agent's own Claude Code registers there too, under the same session: it is told apart by
+   * its parent, this server. A process whose parent cannot be read is counted as another's, so a
+   * look that cannot tell warns rather than stays quiet. Runs on the watch timer.
+   */
+  checkSessions(): void {
+    const runs = [...this.live.entries()].filter(([id]) => this.agents.get(id)?.sessionId);
+    if (!runs.length) {
+      this.ownPids.clear();
+      return;
+    }
+    const at = new Date().toISOString();
+    let found: SessionShared | undefined;
+    let sessions: LiveSession[] = [];
+    try {
+      const r = (this.adoptDeps.liveSessions ?? (() => readLiveSessionsReport({ branches: false })))();
+      if (r.report.status === "unreadable" || r.report.status === "partial") found = { at, unread: `Claude Code's live sessions could not all be read (${r.report.errors.join("; ")})` };
+      else sessions = r.sessions;
+    } catch (e) {
+      found = { at, unread: `Claude Code's live sessions could not be read (${(e as Error).message})` };
+    }
+    const seen = new Set(sessions.map((t) => t.pid));
+    for (const pid of this.ownPids) if (!seen.has(pid)) this.ownPids.delete(pid);
+    for (const [id, live] of runs) {
+      const rec = this.agents.get(id)!;
+      let next: SessionShared | undefined = found;
+      if (!next) {
+        const others = sessions
+          .filter((t) => t.sessionId === rec.sessionId && !this.isOwnProcess(t.pid))
+          .map((t) => ({ pid: t.pid, status: t.status, since: t.startedAt ? new Date(t.startedAt).toISOString() : at }))
+          .sort((a, b) => a.pid - b.pid);
+        next = others.length ? { at, others } : undefined;
+      }
+      // The transcript records arrivals and ends only from looks that could read: one that could not
+      // claims no process ended, and the next good look compares with the last good one.
+      if (!next || "others" in next) {
+        const now = new Set(next ? next.others.map((o) => o.pid) : []);
+        for (const o of next?.others ?? []) if (!live.sharedPids?.has(o.pid)) this.record(id, "host", { event: "session-shared", pid: o.pid, status: o.status, sessionId: rec.sessionId });
+        for (const pid of live.sharedPids ?? []) if (!now.has(pid)) this.record(id, "host", { event: "session-shared-ended", pid, sessionId: rec.sessionId });
+        live.sharedPids = now;
+      }
+      const key = (v: SessionShared | undefined) => (!v ? "" : "unread" in v ? `?${v.unread}` : v.others.map((o) => `${o.pid}:${o.status}`).join(","));
+      const changedNow = key(live.shared) !== key(next);
+      live.shared = next;
+      if (changedNow) this.emitFn({ type: "agent", data: this.view(rec) });
+    }
+  }
+
+  /** Is `pid` a process this server started (an agent's own Claude Code)? */
+  private isOwnProcess(pid: number): boolean {
+    if (this.ownPids.has(pid)) return true;
+    if (this.parentPid(pid) !== process.pid) return false;
+    this.ownPids.add(pid);
+    return true;
+  }
+
   /** 409 while a terminal runs `sid`; 503 when that cannot be known (#311). */
   private refuseLiveInTerminal(sid: string, doing: string): void {
     const live = liveSession(sid, this.adoptDeps.liveSessions);
@@ -2476,6 +2562,13 @@ function userContent(text: string, images: CheckedImage[]): string | Exclude<SDK
 }
 
 /** The background tasks still running in a run, ambient ones left out (#312). */
+/** The parent of `pid`, from `ps`; undefined when it cannot be read (the process has ended). */
+export function parentPidOf(pid: number): number | undefined {
+  const r = spawnSync("ps", ["-o", "ppid=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 });
+  const n = Number.parseInt((r.stdout ?? "").trim(), 10);
+  return r.status === 0 && Number.isFinite(n) ? n : undefined;
+}
+
 function runningTasks(live: Live): AgentTask[] {
   return [...live.tasks.values()].filter((t) => t.running);
 }

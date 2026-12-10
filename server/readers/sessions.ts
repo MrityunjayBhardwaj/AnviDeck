@@ -54,9 +54,10 @@ export function readLiveSessions(): LiveSession[] {
  * Live sessions plus a report. No registry directory, or no running session,
  * is "none". A registry directory or file that can't be read or parsed is
  * listed in errors (status unreadable/partial) instead of being skipped
- * silently.
+ * silently. `branches: false` leaves each session's branch out (null), for a look taken often.
  */
-export function readLiveSessionsReport(): { sessions: LiveSession[]; report: ReadReport } {
+export function readLiveSessionsReport(opts: { branches?: boolean } = {}): { sessions: LiveSession[]; report: ReadReport } {
+  const branches = opts.branches ?? true;
   const errors: string[] = [];
   let files: string[];
   try {
@@ -98,7 +99,8 @@ export function readLiveSessionsReport(): { sessions: LiveSession[]; report: Rea
               : 0,
       version: typeof raw.version === "string" ? raw.version : "",
       kind: typeof raw.kind === "string" ? raw.kind : "",
-      branch: gitBranch(cwd),
+      // Asking git each session's branch costs a process per session: a frequent look skips it (#327).
+      branch: branches ? gitBranch(cwd) : null,
       ...(typeof raw.waitingFor === "string" && raw.waitingFor ? { waitingFor: raw.waitingFor } : {}),
     });
   }
