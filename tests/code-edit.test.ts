@@ -349,16 +349,29 @@ describe("a live terminal Claude Code session keeps its folder read-only", () =>
     expect(refused(() => applyEdit("p", body("src/a.ts", top, "x\n"), deps(top, () => [agentHere], both))).detail.touching?.map((t) => t.id)).toEqual(["ag-1", "sess-term-2"]);
   });
 
-  test("a session whose agent is not named as keeping the file stays listed: it may be the only sign of work there", () => {
+  test("a session whose agent is not named as keeping the file stays listed: it may be the only sign of work there; it is named as the agent's (#334)", () => {
     const top = repo();
     const elsewhere = join(scratch("code-else-"), "x");
     const sess = () => ({ sessions: [{ sessionId: "sess-agent-1", pid: 42, cwd: top, status: "busy" }], report: { status: "ok" as const, errors: [] } });
     // The host says the agent works in another folder (or has stopped), yet its session works here.
     for (const a of [fact({ id: "ag-1", cwd: elsewhere, sessionId: "sess-agent-1" }), fact({ id: "ag-1", cwd: top, sessionId: "sess-agent-1", running: false, status: "stopped" })]) {
       const e = refused(() => applyEdit("p", body("src/a.ts", top, "x\n"), deps(top, () => [a], sess)));
-      expect(e.detail.touching?.map((t) => [t.id, t.why])).toEqual([["sess-agent-1", "a terminal session works in this folder"]]);
+      expect(e.detail.touching?.map((t) => [t.id, t.why])).toEqual([["ag-1", "an agent's session works in this folder"]]);
+      expect(e.detail.touching?.[0]?.detail).toBe(`agent ag-1's Claude Code session (pid 42, busy) works in ${top}, which holds this file`);
     }
     expect(readFileSync(join(top, "src", "a.ts"), "utf8")).toBe("export const a = 1;\n");
+  });
+
+  test("an agent working elsewhere whose Claude Code edited this file refuses, named as the agent, not as a terminal (#334)", () => {
+    const top = repo();
+    const elsewhere = scratch("code-agent-else-");
+    const a = fact({ id: "ag-2", cwd: elsewhere, sessionId: "sess-agent-2" });
+    const sess = () => ({ sessions: [{ sessionId: "sess-agent-2", pid: 52, cwd: elsewhere, status: "busy" }], report: { status: "ok" as const, errors: [] } });
+    const d = { ...deps(top, () => [a], sess), sessionEdits: () => ({ edits: [{ abs: join(top, "src", "a.ts"), tool: "Write", at: "2026-12-10T09:00:00Z" }], files: 1 }) };
+    const e = refused(() => applyEdit("p", body("src/a.ts", top, "x\n"), d));
+    expect(e.detail.touching?.map((t) => [t.id, t.why])).toEqual([["ag-2", "an agent's session edited this file"]]);
+    expect(e.detail.touching?.[0]?.detail).toContain("agent ag-2's Claude Code session (pid 52, busy), working in");
+    expect(JSON.stringify(e.detail.touching)).not.toContain("terminal");
   });
 
   test("sessions that could not all be read keep every file read-only", () => {

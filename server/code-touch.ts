@@ -55,7 +55,7 @@ export function terminalTouching(
   abs: string,
   read: { sessions: TerminalSession[]; report: ReadReport },
   listedAgents: ReadonlyMap<string, string> = new Map(),
-  opts: { editsOf?: (t: TerminalSession) => SessionEdits; keyOf?: (p: string) => string | null } = {},
+  opts: { editsOf?: (t: TerminalSession) => SessionEdits; keyOf?: (p: string) => string | null; agentOf?: ReadonlyMap<string, string> } = {},
 ): Touching[] {
   if (read.report.status === "unreadable" || read.report.status === "partial")
     return [{ id: "terminal sessions", status: read.report.status, why: "sessions not known", detail: `the live Claude Code sessions could not all be read (${read.report.errors.join("; ")}), so whether one works in this folder is not known` }];
@@ -68,25 +68,29 @@ export function terminalTouching(
   const out: Touching[] = [];
   for (const t of read.sessions) {
     if (t.sessionId && listedAgents.has(t.sessionId)) continue;
-    const id = t.sessionId || `pid ${t.pid}`;
-    const who = `a terminal Claude Code session (${t.sessionId.slice(0, 8) || "no session id"}, pid ${t.pid}, ${t.status})`;
+    // An AnviDeck agent's Claude Code is listed here too, under its session (seen in #327): one the
+    // host does not name as keeping this file is still listed (#252), named as the agent's (#334).
+    const agent = t.sessionId ? opts.agentOf?.get(t.sessionId) : undefined;
+    const id = agent ?? (t.sessionId || `pid ${t.pid}`);
+    const who = agent ? `agent ${agent}'s Claude Code session (pid ${t.pid}, ${t.status})` : `a terminal Claude Code session (${t.sessionId.slice(0, 8) || "no session id"}, pid ${t.pid}, ${t.status})`;
+    const whose = agent ? "an agent's session" : "a terminal session";
     if (!t.cwd) {
-      out.push({ id, status: t.status, why: "a terminal session's folder is not known", detail: `${who} names no working folder, so whether it works on this file is not known` });
+      out.push({ id, status: t.status, why: `${whose}'s folder is not known`, detail: `${who} names no working folder, so whether it works on this file is not known` });
       continue;
     }
     if (inside(file, realOr(t.cwd))) {
-      out.push({ id, status: t.status, why: "a terminal session works in this folder", detail: `${who} works in ${t.cwd}, which holds this file` });
+      out.push({ id, status: t.status, why: `${whose} works in this folder`, detail: `${who} works in ${t.cwd}, which holds this file` });
       continue;
     }
     const e = editsOf(t);
     // The same repository file has the same name: only those edits are worth a git call.
     const hit = e.edits.find((x) => basename(x.abs) === name && (realOr(x.abs) === file || ((fileKey ??= keyOf(abs)) !== null && keyOf(x.abs) === fileKey)));
     if (hit) {
-      out.push({ id, status: t.status, why: "a terminal session edited this file", detail: `${who}, working in ${t.cwd}, edited this file with ${hit.tool} at ${hit.at} (${hit.abs})` });
+      out.push({ id, status: t.status, why: `${whose} edited this file`, detail: `${who}, working in ${t.cwd}, edited this file with ${hit.tool} at ${hit.at} (${hit.abs})` });
       continue;
     }
     if (e.unreadable)
-      out.push({ id, status: t.status, why: "a terminal session's edits are not known", detail: `${who}, working in ${t.cwd}: ${e.unreadable}, so whether it edited this file is not known` });
+      out.push({ id, status: t.status, why: `${whose}'s edits are not known`, detail: `${who}, working in ${t.cwd}: ${e.unreadable}, so whether it edited this file is not known` });
   }
   return out;
 }

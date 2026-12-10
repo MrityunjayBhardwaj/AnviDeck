@@ -150,6 +150,10 @@ export interface Touching {
     | "a terminal session edited this file"
     | "a terminal session's edits are not known"
     | "a terminal session's folder is not known"
+    | "an agent's session works in this folder"
+    | "an agent's session edited this file"
+    | "an agent's session's edits are not known"
+    | "an agent's session's folder is not known"
     | "sessions not known";
   detail: string;
 }
