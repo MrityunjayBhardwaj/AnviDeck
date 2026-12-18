@@ -12,6 +12,8 @@ import { messagesIn, parseMessageRequest, renderForAgent } from "../shared/agent
 import type { PendingPermission } from "../shared/permission-requests";
 import { elsewhereText, type RunsElsewhere } from "../shared/agent-elsewhere";
 import { agentRequests, keepCardsOf, onAnswerSent } from "./components/PermissionRequests";
+import { keepUnfollowed, listRead, unfollowedText, type Unfollowed } from "./shell/activity";
+import { mayBeStale } from "./components/agents-model";
 
 interface Agent {
   /** Interrupted by you (#304), when; an interrupt on its way (#304). */
@@ -50,6 +52,8 @@ interface Overview {
   cap: number;
   running: number;
   registry: string;
+  /** This server could not read the shared registry: it lists only its own agents (#297). */
+  registryUnread?: string;
   agents: Agent[];
 }
 
@@ -57,6 +61,11 @@ const root = document.getElementById("agent-host")!;
 const agents = new Map<string, Agent>();
 let selected: string | null = location.hash.slice(1) || null;
 let transcript: Line[] = [];
+/**
+ * Set while this server cannot read the shared registry (#297, #315): other servers' agents are
+ * not followed, so their rows, and this server's agents that are not running, may be out of date.
+ */
+let unfollowed: Unfollowed | undefined;
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Record<string, string> = {}, ...kids: (Node | string)[]): HTMLElementTagNameMap[K] {
   const e = document.createElement(tag);
@@ -275,8 +284,11 @@ function renderList(): void {
       b.onclick = (ev) => { ev.stopPropagation(); void act(() => call("POST", `/${a.id}/resume`, { prompt: inp.value })); };
       actions.append(inp, " ", b);
     }
+    const stale = unfollowed && mayBeStale(a)
+      ? el("div", { class: "err", "data-stale": "" }, `This row may be out of date: ${unfollowedText(unfollowed)}.`)
+      : "";
     const tr = el("tr", { "data-id": a.id, class: a.id === selected ? "sel" : "" },
-      el("td", {}, a.id),
+      el("td", {}, a.id, stale),
       el("td", {}, el("span", { class: "status", style: `color:${STATUS_COLOR[a.status] ?? "inherit"}` },
         a.interrupted && a.running ? "interrupted, waits for your message" : a.status === "waiting" ? `waiting on you (${a.pendingPermissions.map((p) => p.toolName).join(", ")})` : a.status),
         // Its parked permission requests (#77), each with Allow and Deny.
@@ -292,7 +304,10 @@ function renderList(): void {
     tr.onclick = () => select(a.id);
     table.append(tr);
   }
-  listBox.replaceChildren(rows.length ? table : el("div", { class: "k" }, "No agents yet."));
+  listBox.replaceChildren(
+    ...(unfollowed ? [el("div", { class: "err", id: "unfollowed" }, `Now: ${unfollowedText(unfollowed)}. Rows this server does not run may be out of date.`)] : []),
+    rows.length ? table : el("div", { class: "k" }, "No agents yet."),
+  );
 }
 
 function summarize(m: Record<string, unknown>): string {
@@ -436,9 +451,15 @@ async function act(fn: () => Promise<unknown>): Promise<void> {
 async function refresh(): Promise<void> {
   void renderActions();
   const o = (await call("GET", "/")) as Overview;
-  renderLogin(o);
+  // Merged with the rows as they are once the read answers. A read that could list only this
+  // server's own agents keeps the other servers' rows, marked, rather than dropping them (#315).
+  const prev = { state: "ok" as const, agents: [...agents.values()], ...(unfollowed ? { unfollowed } : {}) };
+  const read = keepUnfollowed<Agent>(prev, listRead(o));
+  if (read.state !== "ok") return;
+  unfollowed = read.unfollowed;
   agents.clear();
-  for (const a of o.agents) agents.set(a.id, a);
+  for (const a of read.agents) agents.set(a.id, a);
+  renderLogin(o);
   renderList();
   if (selected && agents.has(selected)) await select(selected);
   else renderDetail();
@@ -460,6 +481,15 @@ function connect(): void {
       transcript.push(line);
       if (txBox) { txBox.append(lineEl(line)); txBox.scrollTop = txBox.scrollHeight; }
       if (line.from === "host" && String(line.message?.event ?? "").startsWith("message-")) renderMessages();
+    } else if (m.type === "agents-watch") {
+      // The server's watch of the shared registry (#297, #315): mark the rows; once it reads
+      // again, read the list again for what changed meanwhile.
+      const w = m.data as { unread: string | null; since?: string };
+      if (w.unread === null) void refresh().catch((e) => { msg.className = "err"; msg.textContent = `could not read agents: ${(e as Error).message}`; });
+      else {
+        unfollowed = { reason: w.unread, ...(w.since ? { since: w.since } : {}) };
+        renderList();
+      }
     }
   };
   // After a reconnect (e.g. server restart) re-read everything: messages may have been missed.

@@ -21,14 +21,14 @@ export interface StripAgent {
   runsElsewhere?: { pid: number; port?: number };
 }
 
-export type AgentsRead =
+export type AgentsRead<A extends { id: string } = StripAgent> =
   | { state: "loading" }
   /**
    * `unfollowed`: this server cannot read the shared registry (#297), so other servers' agents
    * are not followed: pushed by the server's watch (with `since`, its last good read), or said by
    * a list read that could only list this server's own agents.
    */
-  | { state: "ok"; agents: StripAgent[]; unfollowed?: Unfollowed }
+  | { state: "ok"; agents: A[]; unfollowed?: Unfollowed }
   /** The server answered that the agent host is off (503 with its reason). */
   | { state: "off"; reason: string }
   /** The request itself failed: we could not look. Never shown as "0 agents". */
@@ -42,6 +42,14 @@ export interface Unfollowed {
 /** "since 15:07:47" in local time, or nothing when the server never read the registry. */
 const sinceText = (u: Unfollowed) => (u.since && !Number.isNaN(Date.parse(u.since)) ? ` since ${new Date(u.since).toLocaleTimeString([], { hour12: false })}` : "");
 
+/**
+ * A list the server answered (GET /api/agents): `registryUnread` means it could list only its own
+ * agents, so other servers' are not followed (#297). Both the shell and /agent-host (#315) read it so.
+ */
+export function listRead<A extends { id: string }>(body: { agents: A[]; registryUnread?: string }): AgentsRead<A> {
+  return { state: "ok", agents: body.agents, ...(body.registryUnread ? { unfollowed: { reason: body.registryUnread } } : {}) };
+}
+
 /** The note on a row that may have changed unseen, and on the Agents screen's host line (#297). */
 export function unfollowedText(u: Unfollowed): string {
   return `other AnviDeck servers' agents not followed${sinceText(u)}: ${u.reason}`;
@@ -52,7 +60,7 @@ export function unfollowedText(u: Unfollowed): string {
  * rows of other servers' agents the page already shows are kept, marked not followed, rather
  * than dropped as if they had gone; the time of the last good read, if pushed, is kept too.
  */
-export function keepUnfollowed(prev: AgentsRead, next: AgentsRead): AgentsRead {
+export function keepUnfollowed<A extends { id: string }>(prev: AgentsRead<A>, next: AgentsRead<A>): AgentsRead<A> {
   if (next.state !== "ok" || !next.unfollowed || prev.state !== "ok") return next;
   const listed = new Set(next.agents.map((a) => a.id));
   const kept = prev.agents.filter((a) => !listed.has(a.id));
