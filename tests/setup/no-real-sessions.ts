@@ -1,4 +1,5 @@
-import { mkdtempSync } from "node:fs";
+import { afterAll } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -11,4 +12,7 @@ import { join } from "node:path";
  * failed 33 tests. Every test process starts with an empty folder of its own instead; a test that
  * wants live sessions writes them there or passes its own list.
  */
-process.env.ANVIDECK_CLAUDE_SESSIONS_DIR = mkdtempSync(join(tmpdir(), "anvideck-test-sessions-"));
+const dir = mkdtempSync(join(tmpdir(), "anvideck-test-sessions-"));
+process.env.ANVIDECK_CLAUDE_SESSIONS_DIR = dir;
+// In a preload, a top-level afterAll runs once, after every test file (process "exit" does not fire under bun test).
+afterAll(() => rmSync(dir, { recursive: true, force: true }));

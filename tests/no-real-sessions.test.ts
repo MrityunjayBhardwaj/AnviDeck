@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { readLiveSessionsReport, sessionsDir } from "../server/readers/sessions";
@@ -17,6 +17,9 @@ function withSessionsDir<T>(dir: string, fn: () => T): T {
 }
 
 describe("tests never read Claude Code's real live sessions (#340)", () => {
+  const made: string[] = [];
+  afterAll(() => { for (const d of made) rmSync(d, { recursive: true, force: true }); });
+
   test("the folder every test-built reader and agent host reads is the preload's scratch folder, not ~/.claude/sessions", () => {
     const dir = sessionsDir();
     expect(dir).not.toBe(join(homedir(), ".claude", "sessions"));
@@ -36,6 +39,7 @@ describe("tests never read Claude Code's real live sessions (#340)", () => {
 
   test("the reader and the host's resume check read the folder the variable names at the time of the call", () => {
     const dir = mkdtempSync(join(tmpdir(), "anvideck-sessions-case-"));
+    made.push(dir);
     writeFileSync(join(dir, `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: "sess-here", cwd: "/x", status: "busy" }));
     const live = withSessionsDir(dir, () => ({ read: readLiveSessionsReport({ branches: false }), check: liveSession("sess-here") }));
     expect(live.read.sessions.map((s) => s.sessionId)).toEqual(["sess-here"]);
