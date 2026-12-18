@@ -16,7 +16,14 @@ import { errText, isAbsent, report } from "./read-status";
  * "Live" = running only: a registry file is kept only if its pid is still
  * alive. Stale files from crashed/closed sessions are dropped.
  */
-const SESSIONS_DIR = join(homedir(), ".claude", "sessions");
+/**
+ * Where Claude Code keeps its live-session files: `~/.claude/sessions`, unless
+ * `ANVIDECK_CLAUDE_SESSIONS_DIR` names another folder. Read on every call, so the
+ * test preload's folder holds for every reader and agent host a test builds (#340).
+ */
+export function sessionsDir(): string {
+  return process.env.ANVIDECK_CLAUDE_SESSIONS_DIR || join(homedir(), ".claude", "sessions");
+}
 
 /** True if a process with this pid currently exists (any owner). */
 function pidAlive(pid: number): boolean {
@@ -59,6 +66,7 @@ export function readLiveSessions(): LiveSession[] {
 export function readLiveSessionsReport(opts: { branches?: boolean } = {}): { sessions: LiveSession[]; report: ReadReport } {
   const branches = opts.branches ?? true;
   const errors: string[] = [];
+  const SESSIONS_DIR = sessionsDir();
   let files: string[];
   try {
     files = readdirSync(SESSIONS_DIR).filter((f) => f.endsWith(".json"));

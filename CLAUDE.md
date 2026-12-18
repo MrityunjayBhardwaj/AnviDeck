@@ -89,7 +89,7 @@ Home (`HomeScreen.ts`, #81): one queue, soonest first, where a permission reques
 | Projects | `~/.claude/projects/<encoded-path>/` (path from the transcripts' `cwd`) | `server/readers/projects.ts` |
 | Catalogues, Ground Truth docs | first existing of `{project}/.anvi`, `{project}/artifacts/.anvi`, `~/.anvideck/projects/{name}/.anvi` (same for `ref`) | `shared/anvi-paths.ts`, `server/readers/catalogue.ts`, `server/readers/ground-truth.ts` |
 | Session transcripts | `~/.claude/projects/<encoded-cwd>/<session>.jsonl` | `server/readers/replay.ts`, `server/readers/home.ts` |
-| Live sessions | `~/.claude/sessions/*.json` | `server/readers/sessions.ts` |
+| Live sessions | `~/.claude/sessions/*.json` (`ANVIDECK_CLAUDE_SESSIONS_DIR` overrides) | `server/readers/sessions.ts` |
 | Hook and routing activity | `/tmp/anvi-hook-*.log`, `/tmp/anvi-route-*.log` | `server/watchers/hook-logger.ts` → WebSocket `/ws` |
 | Framework history | `~/.claude` git repo | `server/readers/git-history.ts` |
 | Design structure | anvi's structure guard (`~/.claude/anvi/scripts/structure-guard.js`) and its registries | `server/readers/structure.ts`, `server/readers/structure-lock.ts` |
@@ -100,7 +100,7 @@ Home (`HomeScreen.ts`, #81): one queue, soonest first, where a permission reques
 
 ### Constraints
 
-- Zero config: point it at `~/.claude/` and `~/.anvideck/` and it works. Overrides are environment variables (`PORT`, `HOST`, `ANVIDECK_HEALTH_DIR`, `ANVIDECK_STRUCTURE_TMP`, `ANVIDECK_STRUCTURE_GUARD`, `ANVIDECK_WORK_TMP`, `ANVIDECK_CURRENCY_REPORT`, `ANVIDECK_GT_CHECK`, `ANVIDECK_HOOK_LOG_DIR`, `ANVIDECK_AGENT_MODE_CAP`, `ANVIDECK_CHECKPOINT_MAX_MB`).
+- Zero config: point it at `~/.claude/` and `~/.anvideck/` and it works. Overrides are environment variables (`PORT`, `HOST`, `ANVIDECK_HEALTH_DIR`, `ANVIDECK_STRUCTURE_TMP`, `ANVIDECK_STRUCTURE_GUARD`, `ANVIDECK_WORK_TMP`, `ANVIDECK_CURRENCY_REPORT`, `ANVIDECK_GT_CHECK`, `ANVIDECK_HOOK_LOG_DIR`, `ANVIDECK_CLAUDE_SESSIONS_DIR` (where Claude Code's live sessions are read, default `~/.claude/sessions`; the test preload points it at an empty scratch folder so tests never read the real one, #340), `ANVIDECK_AGENT_MODE_CAP`, `ANVIDECK_CHECKPOINT_MAX_MB`).
 - This machine only, by default (#66).
 - No cloud service of AnviDeck's own and no telemetry. Network use is GitHub through `gh`, and, once #75 lands, the agents' own Claude Code sessions on the user's login.
 - Fast startup: lazy file reads, immediate UI render.
