@@ -396,6 +396,13 @@ export function buildTimeline(input: TimelineInput): Timeline {
       attach({ at: l.at, attachment: obj(m.attachment) });
       continue;
     }
+    // /clear (#309): Claude Code goes on in a new session with an empty context. Seen on a real
+    // session 2026-12-19: the reset names the old session, and every message after it the new one.
+    if (m.type === "conversation_reset" && l.from === "sdk") {
+      const old = str(m.session_id).slice(0, 8);
+      items.push({ kind: "event", at: l.at, text: `Claude Code started a new session${m.trigger === "clear" ? " (/clear)" : ""}: from here its context is empty, and what is above is not in its conversation${old ? ` (session ${old} keeps it)` : ""}`, tone: "warn" });
+      continue;
+    }
     if (m.type === "result" && l.from === "sdk") {
       const ok = m.subtype === "success" && !m.is_error;
       if (interruptSent && !ok) {

@@ -146,14 +146,24 @@ export function newestPlanUsage<T extends { id: string; planUsage?: PlanUsage }>
 }
 
 /**
- * Commands AnviDeck has its own control for, said beside them. Each still goes to Claude Code
- * unchanged when sent; the note only says where the card does the same.
+ * Built-in commands that AnviDeck has its own control for, or that do something different here
+ * from what they do in a terminal, said beside them. Each still goes to Claude Code unchanged
+ * when sent; the note only says what to expect. The terminal ones were each sent to an SDK
+ * session on 2026-12-19 (Claude Code 2.1.353; none made a model call): /clear answered with
+ * a conversation_reset and a new session id, /focus with "isn't available here yet", /color with
+ * "Session color set", /rename with session_title_changed. /heapdump was not sent: what it does
+ * is its own description's.
  */
 const NOTES: Record<string, string> = {
   compact: "also the card's Compact button",
   context: "the card shows the context use after each turn",
   usage: "the Agents screen shows the plan's usage windows",
   model: "the card's Model control changes it and AnviDeck records it (#305)",
+  clear: "starts a new session: the card keeps what came before, and Resume goes on in the new one",
+  color: "colours a terminal's prompt bar; AnviDeck has none, so nothing changes here",
+  focus: "a terminal view: Claude Code answers that it isn't available here",
+  rename: "renames the session in Claude Code's own lists; AnviDeck's tab keeps its name",
+  heapdump: "writes a heap dump of the agent's Claude Code to your Desktop",
 };
 
 /** The session's commands (SlashCommand[]), named and sorted, without Claude Code's internal ones (names starting "__"). */
