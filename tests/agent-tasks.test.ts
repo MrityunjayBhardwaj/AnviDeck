@@ -5,9 +5,9 @@
 // when a task ends after the agent's result, Claude Code takes a turn by itself to report it (a new
 // init, a reply, a second result); and the process exits once its tasks are over and its input is.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Hono } from "hono";
 import type { Options, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { AgentHost, type QueryFn } from "../server/agents/host";
@@ -15,7 +15,7 @@ import { AgentRegistry } from "../server/agents/registry";
 import { loginOnlyEnv } from "../server/agents/login";
 import { agentRoutes } from "../server/routes/agents";
 import { modeCapFrom } from "../shared/agent-modes";
-import { holdText, liveTaskSet, mcpServers, mcpServerText, mcpText, shownTasks, taskText, type AgentTask } from "../shared/agent-tasks";
+import { hasOutput, holdText, liveTaskSet, mcpServers, mcpServerText, mcpText, OUTPUT_LINES, outputLines, outputText, shownTasks, taskText, type AgentTask } from "../shared/agent-tasks";
 
 const dirs: string[] = [];
 const scratch = () => {
@@ -69,8 +69,10 @@ const lifecycle = (command_uuid: string) => ({ type: "command_lifecycle", comman
  * the prompt stream is open), `finishTask()` lets it complete, and either way Claude Code then
  * takes a turn to report it. It runs until its input is closed and no task runs, or it is aborted.
  */
-function fakeClaude(o: { tasks?: boolean; mcpFails?: boolean; reconnectFails?: boolean; holdFirst?: boolean; replyDelayMs?: number } = {}) {
-  const seen = { stopTask: [] as string[], reconnect: [] as string[], mcpAsks: 0, inputClosed: false, aborted: false, exited: false, prompts: [] as string[] };
+function fakeClaude(o: { tasks?: boolean; mcpFails?: boolean; reconnectFails?: boolean; holdFirst?: boolean; replyDelayMs?: number; output?: "none" | "fails"; closeInput?: boolean } = {}) {
+  // What the task has printed so far, as get_task_output answers it (#323).
+  let printed = "";
+  const seen = { stopTask: [] as string[], reconnect: [] as string[], outputAsks: [] as unknown[], mcpAsks: 0, inputClosed: false, aborted: false, exited: false, prompts: [] as string[] };
   let push: ((m: SDKMessage | "closed" | "aborted") => void) | undefined;
   let taskRunning = false;
   let release: (() => void) | undefined;
@@ -102,6 +104,8 @@ function fakeClaude(o: { tasks?: boolean; mcpFails?: boolean; reconnectFails?: b
       for await (const m of prompt) {
         const text = String(m.message.content);
         seen.prompts.push(text);
+        // Stops reading its input at once: the session's input closes while its task runs.
+        if (o.closeInput) break;
         if (seen.prompts.length === 1) continue;
         const u = (m as { uuid?: string }).uuid;
         if (u) push!(lifecycle(u));
@@ -154,25 +158,37 @@ function fakeClaude(o: { tasks?: boolean; mcpFails?: boolean; reconnectFails?: b
         seen.reconnect.push(name);
         if (o.reconnectFails) throw new Error("server exited with code 1");
       },
+      // The query's control channel (#323): get_task_output answers with { response: { output, total_bytes, truncated } }.
+      ...(o.output === "none"
+        ? {}
+        : {
+            request: async (r: { subtype: string; task_id: string }) => {
+              seen.outputAsks.push(r);
+              if (seen.inputClosed) return new Promise(() => {});
+              if (o.output === "fails") throw new Error("Unknown task_id: b7fw1hu2v");
+              return { response: { output: printed, total_bytes: Buffer.byteLength(printed), truncated: false } };
+            },
+          }),
       close: () => {},
     };
     return Object.assign(gen, extra) as unknown as ReturnType<QueryFn>;
   };
-  return { query, seen, finishTask: () => endTask("completed"), loseTask: () => endTask("silent"), release: () => release?.() };
+  return { query, seen, finishTask: () => endTask("completed"), loseTask: () => endTask("silent"), release: () => release?.(), print: (t: string) => (printed += t) };
 }
 
-function makeHost(f: ReturnType<typeof fakeClaude>, exitGraceMs = 60_000, emitted: { status: string; hold: boolean }[] = []) {
+function makeHost(f: ReturnType<typeof fakeClaude>, exitGraceMs = 60_000, emitted: { status: string; hold: boolean; tasks?: AgentTask[] }[] = [], taskOutputMs = 60_000) {
   return new AgentHost({
     registry: new AgentRegistry(scratch()),
     query: f.query,
     resolveClaude: () => ({ path: "/fake/claude", realPath: "/fake/claude-2", fileId: "1:1:1" }),
     env: () => loginOnlyEnv({ PATH: "/usr/bin" }),
     emit: (e) => {
-      if (e.type === "agent") emitted.push({ status: e.data.status, hold: e.data.hold !== undefined });
+      if (e.type === "agent") emitted.push({ status: e.data.status, hold: e.data.hold !== undefined, tasks: e.data.tasks });
     },
     modeCap: modeCapFrom("acceptEdits"),
     messageWaitMs: 300,
     exitGraceMs,
+    taskOutputMs,
     checkpoints: null,
   });
 }
@@ -455,5 +471,154 @@ describe("the routes (#312, #313)", () => {
     const r4 = await post("/tasks/nope/stop");
     expect(r4.status).toBe(409);
     await until(() => !host.get(a.id).running);
+  });
+});
+
+describe("a background task's latest output on its row (#323)", () => {
+  const out = (host: AgentHost, id: string) => host.get(id).tasks?.find((t) => t.id === TASK)?.output;
+
+  test("while it runs: its last lines, read with get_task_output for that task, and read again as it prints more", async () => {
+    const f = fakeClaude();
+    const host = makeHost(f, 60_000, [], 20);
+    const a = host.start({ cwd: scratch(), prompt: "start a server" });
+    await until(() => host.get(a.id).hold !== undefined);
+    f.print("\x1b[32mlistening on :5173\x1b[0m\n");
+    await until(() => (JSON.stringify(out(host, a.id)) ?? "").includes("listening"));
+    expect(out(host, a.id)).toEqual({ at: expect.any(String), lines: ["listening on :5173"], totalBytes: 28, truncated: false });
+    expect(f.seen.outputAsks[0]).toEqual({ subtype: "get_task_output", task_id: TASK });
+    f.print("GET / 200\nbuild 10%\rbuild 100%\n");
+    await until(() => (out(host, a.id) as { lines?: string[] })?.lines?.length === 3);
+    expect((out(host, a.id) as { lines: string[] }).lines).toEqual(["listening on :5173", "GET / 200", "build 100%"]);
+    host.stop(a.id);
+  });
+
+  test("after it ends: read once more at once, before Claude Code's report closes its session, then no longer", async () => {
+    const f = fakeClaude();
+    const pushed: { status: string; hold: boolean; tasks?: AgentTask[] }[] = [];
+    const host = makeHost(f, 60_000, pushed, 20);
+    const a = host.start({ cwd: scratch(), prompt: "start a build" });
+    await until(() => host.get(a.id).hold !== undefined);
+    f.print("compiling\n");
+    await until(() => (JSON.stringify(out(host, a.id)) ?? "").includes("compiling"));
+    await host.keepRunning(a.id);
+    f.print("done in 2.1 s\n");
+    f.finishTask();
+    // The card lists tasks only while Claude Code runs: the read after the end lands in that window.
+    await until(() => !host.get(a.id).running);
+    const last = pushed.map((p) => p.tasks?.find((t) => t.id === TASK)).filter((t) => t && !t.running && t.output).at(-1);
+    expect(last?.output).toMatchObject({ lines: ["compiling", "done in 2.1 s"] });
+    expect(outputText(last!.output, false)?.text).toContain("as it ended");
+    const asked = f.seen.outputAsks.length;
+    await tick(150);
+    expect(f.seen.outputAsks.length).toBe(asked);
+  });
+
+  test("an ended task whose session stays open is read once after its end, not on every interval", async () => {
+    const f = fakeClaude();
+    const host = makeHost(f, 60_000, [], 20);
+    const a = host.start({ cwd: scratch(), prompt: "start a build" });
+    await until(() => host.get(a.id).hold !== undefined);
+    f.print("half\n");
+    await until(() => (JSON.stringify(out(host, a.id)) ?? "").includes("half"));
+    // Only the live set says it is gone, and Claude Code takes no turn: the session stays open.
+    f.print("whole\n");
+    f.loseTask();
+    await until(() => host.get(a.id).tasks?.[0]?.running === false && (JSON.stringify(out(host, a.id)) ?? "").includes("whole"));
+    const asked = f.seen.outputAsks.length;
+    await tick(200);
+    expect(host.get(a.id).running).toBe(true);
+    expect(f.seen.outputAsks.length).toBe(asked);
+    host.stop(a.id);
+  });
+
+  test("a task that leaves the live set is read at once, not at the next interval", async () => {
+    const f = fakeClaude();
+    const host = makeHost(f, 60_000, [], 60_000);
+    const a = host.start({ cwd: scratch(), prompt: "start a build" });
+    await until(() => host.get(a.id).hold !== undefined);
+    expect(f.seen.outputAsks).toHaveLength(0);
+    f.print("exit 0\n");
+    f.loseTask();
+    await until(() => (JSON.stringify(out(host, a.id)) ?? "").includes("exit 0"), 1000);
+    host.stop(a.id);
+  });
+
+  test("a task never read before its session's input closed says why, rather than showing nothing", async () => {
+    const f = fakeClaude({ closeInput: true });
+    const host = makeHost(f, 60_000, [], 20);
+    const a = host.start({ cwd: scratch(), prompt: "start a sleep" });
+    await until(() => out(host, a.id) !== undefined);
+    expect(out(host, a.id)).toEqual({ at: expect.any(String), unread: "the agent's session is closing, and Claude Code no longer answers" });
+    expect(f.seen.outputAsks).toHaveLength(0);
+    host.stop(a.id);
+  });
+
+  test("a task with nothing printed yet says so, rather than showing nothing", async () => {
+    const f = fakeClaude();
+    const host = makeHost(f, 60_000, [], 20);
+    const a = host.start({ cwd: scratch(), prompt: "start a sleep" });
+    await until(() => out(host, a.id) !== undefined);
+    expect(out(host, a.id)).toMatchObject({ lines: [], totalBytes: 0 });
+    expect(outputText(out(host, a.id), true)?.text).toMatch(/^Output: nothing printed yet, read \d\d:\d\d:\d\d UTC\.$/);
+    host.stop(a.id);
+  });
+
+  test("a Claude Code that cannot be asked, or refuses, is said on the row with why", async () => {
+    for (const [mode, why] of [["none", "offers no way to read a task's output"], ["fails", "Unknown task_id: b7fw1hu2v"]] as const) {
+      const f = fakeClaude({ output: mode });
+      const host = makeHost(f, 60_000, [], 20);
+      const a = host.start({ cwd: scratch(), prompt: "start a sleep" });
+      await until(() => out(host, a.id) !== undefined);
+      expect(out(host, a.id)).toEqual({ at: expect.any(String), unread: expect.stringContaining(why) });
+      expect(outputText(out(host, a.id), true)).toEqual({ tone: "bad", text: expect.stringContaining(`Output: could not read (`) });
+      host.stop(a.id);
+    }
+  });
+
+  test("a subagent task has no output to read, and is never asked for one", async () => {
+    expect(hasOutput("local_bash")).toBe(true);
+    expect(hasOutput("monitor")).toBe(true);
+    expect(hasOutput("local_agent")).toBe(false);
+  });
+});
+
+describe("a task's output as the row shows it (#323)", () => {
+  test("plain text: colours and cursor codes removed, a rewritten progress line as it stands, blank lines inside kept", () => {
+    const r = outputLines({ output: "\x1b]0;title\x07\x1b[1;31mERR\x1b[0m one\n\nprogress 1/3\rprogress 3/3\r\nlast\n\n", total_bytes: 61, truncated: false })!;
+    expect(r).toEqual({ lines: ["ERR one", "", "progress 3/3", "last"], totalBytes: 61, truncated: false });
+  });
+
+  test("only the last lines, each cut to a readable length; Claude Code's own truncation is kept", () => {
+    const many = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join("\n");
+    const r = outputLines({ output: many, total_bytes: 9000, truncated: true })!;
+    expect(r.lines).toHaveLength(OUTPUT_LINES);
+    expect(r.lines.at(-1)).toBe("line 20");
+    expect(r.truncated).toBe(true);
+    expect(outputLines({ output: "x".repeat(500) })!.lines[0]).toHaveLength(240);
+    expect(outputLines({ output: "a\nb" })!.truncated).toBe(false);
+  });
+
+  test("an answer without an output string is no answer; the heading names size and when", () => {
+    expect(outputLines({ total_bytes: 3 })).toBeNull();
+    expect(outputLines(null)).toBeNull();
+    const at = "2026-12-18T10:00:00.000Z";
+    expect(outputText(undefined, true)).toBeNull();
+    expect(outputText({ at, lines: ["a", "b"], totalBytes: 4, truncated: false }, true)?.text).toBe("Output, 2 lines, read 10:00:00 UTC:");
+    expect(outputText({ at, lines: ["a"], totalBytes: 9000, truncated: true }, false)?.text).toBe("Output, last 1 lines of 9 KB, as it ended, read 10:00:00 UTC:");
+    expect(outputText({ at, unread: "no answer" }, true)).toEqual({ tone: "bad", text: "Output: could not read (no answer), 10:00:00 UTC." });
+  });
+});
+
+describe("the SDK still offers what the output read relies on (#323)", () => {
+  // get_task_output has no public method: the host sends it on the query's request(), as the SDK's
+  // own stopTask does. An SDK upgrade that changes either turns this red before any row says
+  // "could not read".
+  const sdk = (f: string) => readFileSync(join(dirname(Bun.resolveSync("@anthropic-ai/claude-agent-sdk", import.meta.dir)), f), "utf8");
+  test("the query sends its control requests through request(), and get_task_output answers output, total_bytes and truncated", () => {
+    expect(sdk("sdk.mjs")).toMatch(/async stopTask\(\w+\)\{await this\.request\(\{subtype:"stop_task"/);
+    const types = sdk("sdk.d.ts");
+    expect(types).toContain("subtype: 'get_task_output';");
+    const answer = types.slice(types.indexOf("declare type SDKControlGetTaskOutputResponse"), types.indexOf("declare type SDKControlGetTaskOutputResponse") + 900);
+    for (const field of ["output: string;", "total_bytes: number;", "truncated: boolean;"]) expect(answer).toContain(field);
   });
 });
