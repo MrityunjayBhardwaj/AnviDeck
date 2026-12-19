@@ -1,6 +1,6 @@
 import { randomUUID, type UUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { liveTaskSet, mcpServers, type AgentTask, type McpReading, type TaskHold } from "../../shared/agent-tasks";
+import { hasOutput, liveTaskSet, mcpServers, outputLines, type AgentTask, type McpReading, type TaskHold, type TaskOutput } from "../../shared/agent-tasks";
 import { agentCommands, compaction, contextReading, contextUnread, planUnread, planUsage, turnTokens, type AgentCommand, type ContextReading, type PlanUsage } from "../../shared/agent-usage";
 import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
@@ -178,6 +178,11 @@ interface Live {
   tasks: Map<string, AgentTask>;
   /** The command of each Bash call made in the background, by tool_use id, to name its task (#312). */
   bashCommands: Map<string, string>;
+  /** Tasks whose output was read once more after they ended (#323): no further read is due. */
+  outputFinal: Set<string>;
+  /** The next read of its tasks' output is scheduled, or one is on its way (#323). */
+  outputTimer?: ReturnType<typeof setTimeout>;
+  outputReading?: boolean;
   /**
    * The turn is over but background tasks still run (#312): the prompt stream stays open, so a task
    * can be stopped (stopTask is not answered once it closes, seen 2026-12-04) and Claude Code can
@@ -208,6 +213,8 @@ interface Live {
     usage?: (opts?: { skipBehaviors?: boolean }) => Promise<unknown>;
     supportedCommands?: () => Promise<unknown>;
     stopTask?: (taskId: string) => Promise<void>;
+    /** The end of a shell or Monitor task's output (#323): Claude Code's get_task_output, sent on the query's request channel. */
+    taskOutput?: (taskId: string) => Promise<unknown>;
     mcpServerStatus?: () => Promise<unknown>;
     reconnectMcpServer?: (name: string) => Promise<void>;
   };
@@ -307,8 +314,9 @@ export interface HostDeps {
    * server started is the agent's own. Default: asks `ps`. Undefined when it cannot be read.
    */
   parentPid?: (pid: number) => number | undefined;
-  /** EXIT_GRACE_MS, MESSAGE_WAIT_MS, HANDOFF_WAIT_MS (tests shorten them). */
+  /** EXIT_GRACE_MS, MESSAGE_WAIT_MS, HANDOFF_WAIT_MS, TASK_OUTPUT_MS (tests shorten them). */
   exitGraceMs?: number;
+  taskOutputMs?: number;
   messageWaitMs?: number;
   handoffWaitMs?: number;
 }
@@ -320,6 +328,8 @@ export interface HostDeps {
  * listed task would only hold a run slot.
  */
 export const EXIT_GRACE_MS = 30_000;
+/** How often a running shell or Monitor task's output is read while the agent's session is open (#323). */
+export const TASK_OUTPUT_MS = 3_000;
 
 /** The SDK's plan-usage call (#307): experimental, its name will change when it is stabilised (sdk.d.ts). */
 const USAGE_METHOD = "usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET";
@@ -382,6 +392,7 @@ export class AgentHost {
   private sweepPending = false;
   private readonly retryMs: number;
   private readonly exitGraceMs: number;
+  private readonly taskOutputMs: number;
   private readonly messageWaitMs: number;
   private readonly handoffWaitMs: number;
   /** Checkpoints per turn (#248), or null when this host takes none. */
@@ -426,6 +437,7 @@ export class AgentHost {
     this.ownerAlive = deps.ownerAlive ?? ((o) => this.ownerAliveDefault(o));
     this.retryMs = deps.retryMs ?? RETRY_MS;
     this.exitGraceMs = deps.exitGraceMs ?? EXIT_GRACE_MS;
+    this.taskOutputMs = deps.taskOutputMs ?? TASK_OUTPUT_MS;
     this.messageWaitMs = deps.messageWaitMs ?? MESSAGE_WAIT_MS;
     this.handoffWaitMs = deps.handoffWaitMs ?? HANDOFF_WAIT_MS;
     this.checkpoints = deps.checkpoints ?? null;
@@ -1561,6 +1573,7 @@ export class AgentHost {
       subagents: new Map(),
       tasks: new Map(),
       bashCommands: new Map(),
+      outputFinal: new Set(),
       mcpAsks: 0,
       timers: new Set(),
     };
@@ -1637,6 +1650,8 @@ export class AgentHost {
       const o = q as unknown as Record<string, unknown>;
       const fn = <T extends unknown[], R>(name: string) => (typeof o[name] === "function" ? (...a: T) => (o[name] as (...a: T) => Promise<R>).apply(q, a) : undefined);
       const set = fn<[AgentMode], void>("setPermissionMode");
+      // get_task_output has no public method in the SDK (0.3.318 to 0.3.352): it is sent as stopTask is, on the query's request channel (#323).
+      const request = fn<[{ subtype: string; task_id: string }], unknown>("request");
       if (set) {
         live.query = {
           setPermissionMode: set,
@@ -1647,6 +1662,7 @@ export class AgentHost {
           usage: fn<[{ skipBehaviors?: boolean }?], unknown>(USAGE_METHOD),
           supportedCommands: fn<[], unknown>("supportedCommands"),
           stopTask: fn<[string], void>("stopTask"),
+          taskOutput: request ? (taskId: string) => request({ subtype: "get_task_output", task_id: taskId }).then((r) => (r as { response?: unknown } | undefined)?.response) : undefined,
           mcpServerStatus: fn<[], unknown>("mcpServerStatus"),
           reconnectMcpServer: fn<[string], void>("reconnectMcpServer"),
         };
@@ -1996,9 +2012,16 @@ export class AgentHost {
             if (x.description) t.description = x.description;
           } else live.tasks.set(x.id, { id: x.id, type: x.type, description: x.description, running: true, seenAt: now });
         }
-        for (const t of live.tasks.values()) if (t.running && !ids.has(t.id)) ended(t, "ended");
+        let gone = false;
+        for (const t of live.tasks.values()) {
+          if (t.running && !ids.has(t.id)) {
+            ended(t, "ended");
+            gone = true;
+          }
+        }
         this.pruneTasks(live);
         this.tasksMoved(rec, live);
+        if (gone) this.scheduleOutputs(rec, live, true);
         return true;
       }
       case "task_started": {
@@ -2007,6 +2030,7 @@ export class AgentHost {
         if (t && cmd) t.command = cmd;
         else if (id && cmd && o.is_backgrounded === true) live.tasks.set(id, { id, type: String(o.task_type ?? "task"), description: String(o.description ?? ""), running: true, seenAt: now, command: cmd });
         if (t || cmd) this.changed(rec);
+        this.scheduleOutputs(rec, live);
         // A subagent's task_started also names it (#267): noteSubagent has read it already.
         return true;
       }
@@ -2024,6 +2048,7 @@ export class AgentHost {
         if (t && typeof st === "string" && st !== "running" && st !== "pending" && st !== "paused") {
           ended(t, st);
           this.changed(rec);
+          this.scheduleOutputs(rec, live, true);
         }
         return true;
       }
@@ -2032,6 +2057,7 @@ export class AgentHost {
         if (t) {
           ended(t, String(o.status ?? "ended"), typeof o.summary === "string" ? o.summary : undefined);
           this.changed(rec);
+          this.scheduleOutputs(rec, live, true);
         }
         return true;
       }
@@ -2054,6 +2080,95 @@ export class AgentHost {
       this.armHold(rec, live);
     }
     this.changed(rec);
+    this.scheduleOutputs(rec, live);
+  }
+
+  /** The shell and Monitor tasks whose output is due a read (#323): running ones, and ended ones not read since they ended. */
+  private outputDue(live: Live): AgentTask[] {
+    return [...live.tasks.values()].filter((t) => hasOutput(t.type) && (t.running || !live.outputFinal.has(t.id)));
+  }
+
+  /**
+   * Read its tasks' output in TASK_OUTPUT_MS, unless a read is already due or nothing is (#323).
+   * `now`: a task has just ended. Read at once: Claude Code then takes a turn to report it, and once
+   * that turn closes the session's input it no longer answers.
+   */
+  private scheduleOutputs(rec: AgentRecord, live: Live, now = false): void {
+    if (live.outputReading || this.live.get(rec.id) !== live || !this.outputDue(live).length) return;
+    if (now) {
+      if (live.outputTimer) {
+        clearTimeout(live.outputTimer);
+        live.timers.delete(live.outputTimer);
+        live.outputTimer = undefined;
+      }
+      this.readOutputs(rec, live);
+      return;
+    }
+    if (live.outputTimer) return;
+    const t = setTimeout(() => {
+      live.timers.delete(t);
+      live.outputTimer = undefined;
+      this.readOutputs(rec, live);
+    }, this.taskOutputMs);
+    t.unref?.();
+    live.timers.add(t);
+    live.outputTimer = t;
+  }
+
+  /**
+   * Read the end of each due task's output (#323), as the terminal's /tasks view does, and keep its
+   * last lines on the task. What cannot be read is said on the task, never left blank: no way to
+   * ask in this SDK, a refusal, or no answer. Once the session's input has closed Claude Code no
+   * longer answers, so the last read stands.
+   */
+  private readOutputs(rec: AgentRecord, live: Live): void {
+    if (this.live.get(rec.id) !== live) return;
+    const due = this.outputDue(live);
+    if (!due.length) return;
+    const at = new Date().toISOString();
+    const read = live.query?.taskOutput;
+    if (!read || !live.input.open) {
+      let moved = false;
+      for (const t of due) {
+        if (!t.running) live.outputFinal.add(t.id);
+        if (!read && !(t.output && "unread" in t.output)) {
+          t.output = { at, unread: live.query ? "this Claude Code SDK offers no way to read a task's output" : "Claude Code has not started yet" };
+          moved = true;
+        } else if (read && !t.output) {
+          // Never read before its session's input closed: say so. A read already shown stands.
+          t.output = { at, unread: "the agent's session is closing, and Claude Code no longer answers" };
+          moved = true;
+        }
+      }
+      if (moved) this.changed(rec);
+      return;
+    }
+    live.outputReading = true;
+    const same = (a: TaskOutput | undefined, b: TaskOutput) => !!a && JSON.stringify({ ...a, at: "" }) === JSON.stringify({ ...b, at: "" });
+    void Promise.all(
+      due.map((t) => {
+        const ended = !t.running;
+        return withTimeout(read(t.id), 10_000, "Claude Code did not answer within 10 s")
+          .then(
+            (raw): TaskOutput => {
+              const r = outputLines(raw);
+              return r ? { at, ...r } : { at, unread: "Claude Code's answer held no output" };
+            },
+            (e): TaskOutput => ({ at, unread: String((e as Error)?.message ?? e).slice(0, 200) }),
+          )
+          .then((out) => {
+            if (ended) live.outputFinal.add(t.id);
+            const moved = !same(t.output, out);
+            t.output = out;
+            return moved;
+          });
+      }),
+    ).then((moved) => {
+      live.outputReading = false;
+      if (this.live.get(rec.id) !== live) return;
+      if (moved.some(Boolean)) this.changed(rec);
+      this.scheduleOutputs(rec, live);
+    });
   }
 
   /**

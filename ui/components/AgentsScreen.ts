@@ -16,7 +16,7 @@
  * Writes go through ui/write.ts only. All text from agents is set as text, never as HTML.
  */
 import { compactText, contextText, matchCommands, planText, turnText, type AgentCommand, type PlanUsage } from "../../shared/agent-usage";
-import { holdText, mcpServerText, mcpText, shownTasks, taskText } from "../../shared/agent-tasks";
+import { holdText, mcpServerText, mcpText, outputText, shownTasks, taskText } from "../../shared/agent-tasks";
 import { modeLine } from "../../shared/agent-modes";
 import { inDesktop, write, WriteError } from "../write";
 import { createImageTray, forgetImages, imageThumbs, type ImageTray } from "./image-attach";
@@ -562,6 +562,14 @@ function tasksBlock(a: HostAgent, out: HTMLElement): HTMLElement | null {
       row.append(" ", b);
     }
     box.append(row);
+    // What it printed last (#323), read-only, as the terminal's /tasks view shows it.
+    const ot = outputText(t.output, t.running);
+    if (ot && t.output) {
+      const o = el("div", `aw-task-out${t.running ? "" : " ended"}`, el("div", ot.tone === "bad" ? "aw-err" : "aw-note", ot.text));
+      o.dataset.output = t.id;
+      if ("lines" in t.output && t.output.lines.length) o.append(el("pre", "aw-out", t.output.lines.join("\n")));
+      box.append(o);
+    }
   }
   return box;
 }

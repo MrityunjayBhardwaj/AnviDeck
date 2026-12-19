@@ -9,6 +9,12 @@
  * answers only while the agent's prompt stream is open; and when a task ends after the agent's
  * result, Claude Code takes another turn by itself to report it.
  *
+ * Output (#323): Claude Code answers a `get_task_output` control request with the end of a shell or
+ * Monitor task's output (the last 8 KiB, the tail the terminal's /tasks view reads), for a running
+ * task and once more after it ends (SDKControlGetTaskOutputRequest, sdk.d.ts 0.3.318). No message
+ * carries it, and the SDK has no public method for it, so the host asks through the query's own
+ * request channel and says so on the row when it cannot.
+ *
  * MCP: the init message lists each server with its status (most read "pending" that early), and
  * `mcpServerStatus()` answers the current state while the prompt stream is open. Claude Code sends
  * no message when a status changes, so the host asks again. Only name, status, error, scope, source
@@ -32,6 +38,48 @@ export interface AgentTask {
   progress?: string;
   /** You asked Claude Code to stop it (when). */
   stopAsked?: string;
+  /** The end of what it printed (#323), for a shell or Monitor task, as last read; or why it could not be read. */
+  output?: TaskOutput;
+}
+
+/** The last lines a task printed, read at `at`, or why they could not be read. */
+export type TaskOutput = { at: string; lines: string[]; totalBytes: number; truncated: boolean } | { at: string; unread: string };
+
+/** How many of its last lines a task's row shows, and how long each may be. */
+export const OUTPUT_LINES = 8;
+const OUTPUT_LINE_CHARS = 240;
+
+/** Whether Claude Code keeps an output for this kind of task: a shell or a Monitor task (#323). */
+export function hasOutput(type: string): boolean {
+  return type === "local_bash" || /monitor/i.test(type);
+}
+
+/**
+ * The last lines of a get_task_output answer, as plain text: terminal escape sequences removed, and
+ * a line a progress bar rewrote with carriage returns shown as it stands now. Null when the answer
+ * has no output string.
+ */
+export function outputLines(raw: unknown): { lines: string[]; totalBytes: number; truncated: boolean } | null {
+  const o = (raw ?? {}) as Record<string, unknown>;
+  if (typeof o.output !== "string") return null;
+  const plain = o.output
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "") // OSC (titles, links)
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "") // CSI (colours, cursor moves)
+    .replace(/\x1b[@-Z\\-_]/g, "");
+  const lines = plain
+    .split("\n")
+    .map((l) => {
+      const parts = l.replace(/\r+$/, "").split("\r");
+      return parts[parts.length - 1]!.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "").trimEnd();
+    })
+    .filter((l, i, all) => l !== "" || (i > 0 && i < all.length - 1));
+  while (lines.length && lines[lines.length - 1] === "") lines.pop();
+  const last = lines.slice(-OUTPUT_LINES).map((l) => (l.length > OUTPUT_LINE_CHARS ? l.slice(0, OUTPUT_LINE_CHARS - 1) + "…" : l));
+  return {
+    lines: last,
+    totalBytes: typeof o.total_bytes === "number" ? o.total_bytes : o.output.length,
+    truncated: o.truncated === true || lines.length > OUTPUT_LINES,
+  };
 }
 
 /**
@@ -115,6 +163,16 @@ export function taskText(t: AgentTask): string {
   const e = t.ended;
   const how = !e ? "ended" : e.status === "ended" ? "ended (Claude Code has not said how yet)" : e.status;
   return `${kind} · ${what} · ${how}${e ? ` at ${clock(e.at)}` : ""}`;
+}
+
+/** The heading over a task's output lines: when it was read and how much there is, or why it could not be read. */
+export function outputText(o: TaskOutput | undefined, running: boolean): { tone: "note" | "bad"; text: string } | null {
+  if (!o) return null;
+  if ("unread" in o) return { tone: "bad", text: `Output: could not read (${o.unread}), ${clock(o.at)}.` };
+  if (!o.lines.length) return { tone: "note", text: `Output: nothing printed yet, read ${clock(o.at)}.` };
+  const size = o.totalBytes >= 1024 ? `${Math.round(o.totalBytes / 1024)} KB` : `${o.totalBytes} bytes`;
+  const shown = o.truncated ? `last ${o.lines.length} lines of ${size}` : o.lines.length === 1 ? "1 line" : `${o.lines.length} lines`;
+  return { tone: "note", text: `Output, ${shown}, ${running ? "read" : "as it ended, read"} ${clock(o.at)}:` };
 }
 
 /** The note while a finished agent's tasks keep its session open. */
