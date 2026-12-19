@@ -5,9 +5,9 @@
 // when a task ends after the agent's result, Claude Code takes a turn by itself to report it (a new
 // init, a reply, a second result); and the process exits once its tasks are over and its input is.
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Hono } from "hono";
 import type { Options, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { AgentHost, type QueryFn } from "../server/agents/host";
@@ -606,5 +606,19 @@ describe("a task's output as the row shows it (#323)", () => {
     expect(outputText({ at, lines: ["a", "b"], totalBytes: 4, truncated: false }, true)?.text).toBe("Output, 2 lines, read 10:00:00 UTC:");
     expect(outputText({ at, lines: ["a"], totalBytes: 9000, truncated: true }, false)?.text).toBe("Output, last 1 lines of 9 KB, as it ended, read 10:00:00 UTC:");
     expect(outputText({ at, unread: "no answer" }, true)).toEqual({ tone: "bad", text: "Output: could not read (no answer), 10:00:00 UTC." });
+  });
+});
+
+describe("the SDK still offers what the output read relies on (#323)", () => {
+  // get_task_output has no public method: the host sends it on the query's request(), as the SDK's
+  // own stopTask does. An SDK upgrade that changes either turns this red before any row says
+  // "could not read".
+  const sdk = (f: string) => readFileSync(join(dirname(Bun.resolveSync("@anthropic-ai/claude-agent-sdk", import.meta.dir)), f), "utf8");
+  test("the query sends its control requests through request(), and get_task_output answers output, total_bytes and truncated", () => {
+    expect(sdk("sdk.mjs")).toMatch(/async stopTask\(\w+\)\{await this\.request\(\{subtype:"stop_task"/);
+    const types = sdk("sdk.d.ts");
+    expect(types).toContain("subtype: 'get_task_output';");
+    const answer = types.slice(types.indexOf("declare type SDKControlGetTaskOutputResponse"), types.indexOf("declare type SDKControlGetTaskOutputResponse") + 900);
+    for (const field of ["output: string;", "total_bytes: number;", "truncated: boolean;"]) expect(answer).toContain(field);
   });
 });
