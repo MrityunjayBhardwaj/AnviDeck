@@ -11,6 +11,7 @@ import { AgentHost, type QueryFn } from "../server/agents/host";
 import { AgentRegistry } from "../server/agents/registry";
 import { loginOnlyEnv } from "../server/agents/login";
 import { agentRoutes } from "../server/routes/agents";
+import { buildTimeline } from "../ui/components/agents-model";
 import { modeCapFrom } from "../shared/agent-modes";
 import {
   agentCommands,
@@ -156,6 +157,29 @@ describe("reading what Claude Code reports (#307, #309)", () => {
     expect(agentCommands({ not: "a list" })).toBeNull();
   });
 
+  test("commands that do something else here than in a terminal say so; a skill of the same name does not (#309)", () => {
+    // As supportedCommands() listed them on 2026-12-19 (Claude Code 2.1.353, SDK session).
+    const real = [
+      { name: "clear", description: "Start a new session with empty context; loops carry over, and the old one stays in /resume", argumentHint: "[name]", aliases: ["reset", "new"], builtin: true },
+      { name: "color", description: "Set the prompt bar color for this session", argumentHint: "[red|blue|green|yellow|purple|orange|pink|cyan|default]", builtin: true },
+      { name: "focus", description: "Toggle focus view: just your prompt, summary, and response", argumentHint: "[on|off]", builtin: true },
+      { name: "rename", description: "Rename the current conversation", argumentHint: "[name]", aliases: ["name"], builtin: true },
+      { name: "heapdump", description: "Dump the JS heap to the Desktop; on Linux with no Desktop folder, the home directory", argumentHint: "", builtin: true },
+      { name: "color", description: "my own skill", argumentHint: "", source: "user" },
+    ];
+    const list = agentCommands(real)!;
+    const note = (n: string, builtin = true) => list.find((c) => c.name === n && !!c.builtin === builtin)?.note;
+    expect(note("clear")).toContain("new session");
+    expect(note("clear")).toContain("Resume goes on in the new one");
+    expect(note("color")).toContain("nothing changes here");
+    expect(note("focus")).toContain("isn't available here");
+    expect(note("rename")).toContain("AnviDeck's tab keeps its name");
+    expect(note("heapdump")).toContain("Desktop");
+    expect(note("color", false)).toBeUndefined();
+    // Aliases find them too.
+    expect(matchCommands(list, "/reset").map((c) => c.name)).toEqual(["clear"]);
+  });
+
   test("compaction line: by whom, the conversation's size before and after", () => {
     expect(compactText(1, { at: AT, trigger: "manual", preTokens: 52519, postTokens: 18544 })).toBe(
       "Compacted once; last by /compact: the conversation went from 52,519 to 18,544 tokens (the context also holds the system prompt, tools and memory), 2026-12-03 06:35 UTC. Detail from before then is only in Claude Code's summary.",
@@ -174,11 +198,11 @@ const lifecycle = (command_uuid: string) => ({ type: "command_lifecycle", comman
  * after, and a read sent then can lose the race. A message "/compact" gets a compact_boundary.
  */
 function fakeClaude(o: { contextFails?: boolean; noContext?: boolean; usageFails?: boolean; holdFirst?: boolean } = {}) {
-  const seen = { contextOpts: [] as unknown[], contextAskedAfterClose: [] as boolean[], prompts: [] as string[], usageOpts: [] as unknown[] };
+  const seen = { contextOpts: [] as unknown[], contextAskedAfterClose: [] as boolean[], prompts: [] as string[], usageOpts: [] as unknown[], resumes: [] as unknown[] };
   let release: (() => void) | undefined;
   let releaseCompact: (() => void) | undefined;
   const query: QueryFn = ({ prompt, options }: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) => {
-    void options;
+    seen.resumes.push(options.resume);
     const it = prompt[Symbol.asyncIterator]();
     let closed = false;
     const next = async () => {
@@ -205,6 +229,14 @@ function fakeClaude(o: { contextFails?: boolean; noContext?: boolean; usageFails
           yield init;
           yield { type: "system", subtype: "commands_changed", commands: COMMANDS_RAW.slice(0, 1), session_id: "s1", uuid: "cc" } as unknown as SDKMessage;
           if (o.holdFirst) await new Promise<void>((r) => (releaseCompact = r));
+        }
+        if (text === "/clear") {
+          // As a real session answered /clear (2026-12-19, Claude Code 2.1.353): the reset names the
+          // old session, and everything after it, init included, carries the new one.
+          yield { type: "conversation_reset", trigger: "clear", new_conversation_id: "c2", session_id: "s1", uuid: "c2" } as unknown as SDKMessage;
+          yield { ...(init as object), session_id: "s2" } as unknown as SDKMessage;
+          yield { ...(result({ input_tokens: 0, output_tokens: 0 }) as object), session_id: "s2", result: "" } as unknown as SDKMessage;
+          continue;
         }
         yield result({ input_tokens: 0, output_tokens: 0 });
       }
@@ -328,6 +360,28 @@ describe("commands and /compact (#309)", () => {
     // The command's own turn reports no tokens: kept as reported.
     await until(() => host.get(a.id).lastTurn?.input === 0);
     await until(() => host.get(a.id).status === "done");
+  });
+
+  test("/clear: the agent follows Claude Code into the new session, keeps its lines, and Resume goes on in the new one", async () => {
+    const { host, a, f } = await running();
+    expect(host.get(a.id).sessionId).toBe("s1");
+    host.message(a.id, { text: "/clear" });
+    f.release();
+    await until(() => host.get(a.id).sessionId === "s2");
+    await until(() => host.get(a.id).status === "done");
+    expect(f.seen.prompts).toEqual(["hi", "/clear"]);
+    // The card's lines are AnviDeck's own record: what came before the reset is still there.
+    const kept = JSON.stringify(host.transcript(a.id));
+    expect(kept).toContain('"session_id":"s1"');
+    expect(kept).toContain("conversation_reset");
+    expect(kept).toContain('"session_id":"s2"');
+    // The card marks where the context was emptied, with the session that keeps what came before.
+    const marks = buildTimeline({ lines: host.transcript(a.id).lines } as never).items.filter((i) => i.kind === "event").map((i) => (i as { text: string; tone: string }));
+    expect(marks).toContainEqual(expect.objectContaining({ text: "Claude Code started a new session (/clear): from here its context is empty, and what is above is not in its conversation (session s1 keeps it)", tone: "warn" }));
+    await until(() => !host.get(a.id).running, 5000).catch(() => undefined);
+    host.resume(a.id, "go on");
+    await until(() => f.seen.resumes.length === 2);
+    expect(f.seen.resumes).toEqual([undefined, "s2"]);
   });
 
   test("an agent that is not running cannot list commands: 409 with why", async () => {
