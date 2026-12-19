@@ -23,8 +23,9 @@ import { agentRoutes } from "../server/routes/agents";
 import { Hono } from "hono";
 
 const dirs: string[] = [];
-const scratch = () => {
-  const d = mkdtempSync(join(tmpdir(), "ckpt-"));
+// Every folder a test makes comes from here, so afterAll removes it (#344).
+const scratch = (prefix = "ckpt-") => {
+  const d = mkdtempSync(join(tmpdir(), prefix));
   dirs.push(d);
   return d;
 };
@@ -474,7 +475,7 @@ describe("Undo through the routes' side (AgentTurns)", () => {
 
   test("a session working in another folder that edited a file in the agent's folder refuses Undo (#288)", async () => {
     const p = project();
-    const elsewhere = mkdtempSync(join(tmpdir(), "anvideck-elsewhere-"));
+    const elsewhere = scratch("anvideck-elsewhere-");
     const ok = { status: "ok", errors: [] } as never;
     let sessions: ReturnType<NonNullable<TurnsOpts["sessions"]>> = { sessions: [], report: ok };
     let edits: ReturnType<NonNullable<TurnsOpts["edits"]>> = { edits: [], files: 1 };
@@ -516,8 +517,8 @@ describe("Undo through the routes' side (AgentTurns)", () => {
 
   test("end to end through the real transcript reader: a subagent's Edit in the agent's folder refuses Undo (#288)", async () => {
     const p = project();
-    const elsewhere = mkdtempSync(join(tmpdir(), "anvideck-elsewhere-"));
-    const projects = mkdtempSync(join(tmpdir(), "anvideck-projects-"));
+    const elsewhere = scratch("anvideck-elsewhere-");
+    const projects = scratch("anvideck-projects-");
     const sid = "e2e28800-0000-4000-8000-000000000288";
     const dir = join(projects, encodeCwd(elsewhere));
     mkdirSync(join(dir, sid, "subagents"), { recursive: true });
@@ -824,5 +825,14 @@ describe("what Clear offers and what the record says (#325)", () => {
     expect(keptText({ kept: true, diskBytes: 2_000_000, images: { count: 0, bytes: 0 } })).not.toContain("image");
     expect(keptText({ kept: false, diskBytes: 0, images: { count: 2, bytes: 3_000_000 } })).toContain("The 2 images sent to it are kept in AnviDeck's images folder (never backed up) and use 3 MB.");
     expect(keptText({ kept: false, diskBytes: 0, images: { count: 1, bytes: 900 } })).toContain("The image sent to it is kept in AnviDeck's images folder (never backed up) and uses 1 KB. Claude Code's own transcript");
+  });
+});
+
+describe("the tests' own scratch folders (#344)", () => {
+  test("every folder this file makes goes through scratch(), so afterAll removes it", () => {
+    const src = readFileSync(import.meta.path, "utf8");
+    // The one direct call is scratch()'s own; any other would be left in the temp folder.
+    expect(src.match(/mkdtempSync\(/g)?.length).toBe(1);
+    expect(src.match(/\bmkdirSync\(\s*(?:join\()?\s*tmpdir\(\)/g)).toBeNull();
   });
 });
