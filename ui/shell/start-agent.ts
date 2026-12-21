@@ -21,13 +21,23 @@ interface Plan {
   /** The ref the worktree starts from, and the local base against origin's as last fetched (#136). */
   startFrom?: string;
   upstream?: { state: string; behind: number; ahead: number; summary: string };
-  issue: { number: number; title: string; url: string; author?: string; byRepoOwner?: boolean };
+  issue: { number: number; title: string; url: string; author?: string; trusted?: boolean; whoSays?: string; who?: { byYou: boolean | null; edited: { at: string; by: string } | null } };
 }
 interface Started extends Plan {
   agent: { id: string; status: string };
   links: Link[];
   anviCheck: { state: string; reason?: string; missing: string[]; differs: { kind: string; have: string; target: string }[] };
   board: { state: string; board?: string; reason?: string };
+}
+
+/** The dialog's line on who filed and last edited the issue (#291): marked unless it is trusted. */
+export function authorLine(i: Plan["issue"]): { cls: string; byYou: "yes" | "no" | "unknown"; edited: "yes" | "no"; text: string } {
+  return {
+    cls: i.trusted ? "sh-dim" : "sh-sa-err",
+    byYou: i.who?.byYou === true ? "yes" : i.who?.byYou === false ? "no" : "unknown",
+    edited: i.who?.edited ? "yes" : "no",
+    text: `${i.whoSays ?? `filed by ${i.author || "someone GitHub does not name"}`}${i.trusted ? "" : ": the agent is told to check it, not follow it"}`,
+  };
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Record<string, string> = {}, ...kids: (Node | string)[]): HTMLElementTagNameMap[K] {
@@ -69,10 +79,9 @@ export function createStartAgent(deps: StartAgentDeps): { open: (project: string
   function planLines(p: Plan): HTMLElement[] {
     return [
       el("div", {}, el("b", {}, `#${p.issue.number} ${p.issue.title}`), el("span", { class: "sh-dim" }, `  ${p.repo}`)),
-      // Who filed it (#141): the agent is told the same, and to check an outsider's issue before acting on it.
-      p.issue.byRepoOwner
-        ? el("div", { id: "sa-author", class: "sh-dim", "data-by-owner": "yes" }, `filed by ${p.issue.author}, the repository's owner`)
-        : el("div", { id: "sa-author", class: "sh-sa-err", "data-by-owner": "no" }, `filed by ${p.issue.author || "someone GitHub does not name"}, not the repository's owner: the agent is told to check it, not follow it`),
+      // Who filed it and who last edited it, against your own login (#141, #291): the agent is told
+      // the same, and to check an issue someone else wrote or edited before acting on it.
+      (() => { const a = authorLine(p.issue); return el("div", { id: "sa-author", class: a.cls, "data-by-you": a.byYou, "data-edited": a.edited }, a.text); })(),
       el("div", {}, el("span", { class: "sh-dim" }, "worktree "), el("span", { id: "sa-worktree" }, p.worktree)),
       el("div", {}, el("span", { class: "sh-dim" }, "branch "), el("span", { id: "sa-branch" }, p.branch), el("span", { class: "sh-dim" }, `  from ${p.startFrom ?? p.base} at ${p.baseSha.slice(0, 12)}`)),
       // The server's own sentence: same, behind (starts from origin's), ahead, or could not be checked.

@@ -6,7 +6,7 @@ import { knownProjects, type KnownProject } from "../readers/repo";
 export { knownProjects, type KnownProject };
 import { HostError, type AgentHost, type AgentView } from "./host";
 import { checkImages } from "./images";
-import { buildIssuePrompt } from "./issue-prompt";
+import { buildIssuePrompt, whoWrote, type IssueWho } from "./issue-prompt";
 import { moveToInProgress, type BoardResult } from "./board";
 import {
   anviLinkCheck,
@@ -70,8 +70,12 @@ export interface IssueInfo {
   labels: string[];
   /** Who filed it, as GitHub names them ("" when it does not say, as for a deleted account). */
   author: string;
-  /** Filed by the repository's owner (the part of owner/name before the slash); false when not known (#141). */
-  byRepoOwner: boolean;
+  /** Whether that is your own GitHub login, and the body's last edit (#291; #141 judged by the repo's owner name). */
+  who: IssueWho;
+  /** Filed by you and not since edited by anyone else: the dialog and prompt say so, else they ask for care. */
+  trusted: boolean;
+  /** The dialog's line: who filed it and who last edited it, as whoWrote says. */
+  whoSays: string;
 }
 
 export interface Plan {
@@ -178,11 +182,43 @@ export class FromIssue {
     try {
       const j = JSON.parse(r.stdout) as { number: number; title: string; body: string | null; state: string; url: string; labels?: { name: string }[]; author?: { login?: unknown } | null };
       const author = typeof j.author?.login === "string" ? j.author.login : "";
-      const owner = repo.split("/")[0]!;
-      const byRepoOwner = author !== "" && author.toLowerCase() === owner.toLowerCase();
-      return { number: j.number, title: j.title, body: j.body ?? "", state: j.state, url: j.url, labels: (j.labels ?? []).map((l) => l.name), author, byRepoOwner };
-    } catch {
+      const info = { number: j.number, title: j.title, body: j.body ?? "", state: j.state, url: j.url, labels: (j.labels ?? []).map((l) => l.name), author };
+      const who = await this.readWho(repo, n, author);
+      const w = whoWrote(author, who);
+      return { ...info, who, trusted: w.trusted, whoSays: `${w.filed}; ${w.edit}` };
+    } catch (e) {
+      if (e instanceof HostError) throw e;
       throw refuse(502, "github-unread", `GitHub's answer for issue #${n} of ${repo} could not be read`);
+    }
+  }
+
+  /**
+   * Your login and the issue's last edit, in one query (#291). A failed read is said in `unread`
+   * and never counts as "you": the issue is then treated as written by someone else.
+   */
+  private async readWho(repo: string, n: number, author: string): Promise<IssueWho> {
+    const [owner, name] = repo.split("/") as [string, string];
+    const query = "query($owner:String!,$name:String!,$n:Int!){viewer{login} repository(owner:$owner,name:$name){issue(number:$n){authorAssociation lastEditedAt editor{login}}}}";
+    // -f keeps owner and name as strings (a numeric name would become a number under -F).
+    const r = await this.run("gh", ["api", "graphql", "-f", `query=${query}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `n=${n}`]);
+    const none = (unread: string): IssueWho => ({ you: "", byYou: null, association: "", edited: null, unread });
+    if (r.code !== 0) return none(`GitHub could not be asked: ${(r.stderr || r.stdout).trim().slice(0, 200) || `gh exited ${r.code}`}`);
+    try {
+      const d = (JSON.parse(r.stdout) as { data?: { viewer?: { login?: unknown }; repository?: { issue?: { authorAssociation?: unknown; lastEditedAt?: unknown; editor?: { login?: unknown } | null } | null } | null } }).data;
+      const you = typeof d?.viewer?.login === "string" ? d.viewer.login : "";
+      const issue = d?.repository?.issue;
+      if (!you) return none("GitHub did not name your login");
+      if (!issue) return none(`GitHub did not answer for issue #${n}`);
+      const at = typeof issue.lastEditedAt === "string" ? issue.lastEditedAt : "";
+      return {
+        you,
+        byYou: author !== "" && author.toLowerCase() === you.toLowerCase(),
+        association: typeof issue.authorAssociation === "string" ? issue.authorAssociation : "",
+        edited: at ? { at, by: typeof issue.editor?.login === "string" ? issue.editor.login : "" } : null,
+        unread: "",
+      };
+    } catch {
+      return none("GitHub's answer could not be read");
     }
   }
 
@@ -258,7 +294,7 @@ export class FromIssue {
         body: p.issue.body,
         url: p.issue.url,
         author: p.issue.author,
-        byRepoOwner: p.issue.byRepoOwner,
+        who: p.issue.who,
         branch: p.branch,
         base: p.base,
         baseSha: p.baseSha,
