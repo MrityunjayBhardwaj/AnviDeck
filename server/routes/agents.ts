@@ -7,6 +7,7 @@ import { AUDIT_KEY, sameOriginWrites } from "../guard";
 import { answersLine } from "../../shared/permission-requests";
 import { replayFromEnv } from "../agents/replay";
 import { FromIssue } from "../agents/from-issue";
+import { NotesAgent } from "../agents/notes-agent";
 import { PushPr } from "../agents/push-pr";
 import { AgentTurns } from "../agents/turns";
 import { CheckpointStore } from "../agents/checkpoints";
@@ -41,6 +42,7 @@ export function agentRoutes(
   fromIssue: FromIssue = new FromIssue(host),
   pushPr: PushPr = new PushPr(host),
   turns: AgentTurns = new AgentTurns(host),
+  notesAgent: NotesAgent = new NotesAgent(host),
 ): Hono {
   const r = new Hono();
   r.use("/*", sameOriginWrites);
@@ -155,6 +157,17 @@ export function agentRoutes(
   // Start an agent from an issue, in its own worktree (#78). The GET says what it would do, or
   // why it would refuse, without making anything; the POST does it.
   r.get("/from-issue/plan", async (c) => c.json(await fromIssue.plan(c.req.query())));
+  // A Notes agent (Re-check a batch, Promote; #184): the GET says where it would work (its own
+  // worktree with .anvi linked, or the project's folder and why) without making anything; the
+  // POST starts it there, only where the panel showed.
+  r.get("/notes/plan", async (c) => c.json(await notesAgent.plan(c.req.query())));
+  r.post("/notes", async (c) => {
+    const b = await body(c);
+    runAudit(c, b);
+    const d = (c.get as (k: string) => unknown)(AUDIT_KEY) as Record<string, string> | undefined;
+    (c.set as (k: string, v: unknown) => void)(AUDIT_KEY, { ...d, kind: String(b.kind ?? ""), cwd: String((b.where as { cwd?: unknown } | undefined)?.cwd ?? "") });
+    return c.json(await notesAgent.start(b), 201);
+  });
   // Carry on a terminal session as an agent (#311): the GET says what Resume here and Fork here
   // would do, or why each is refused, without starting anything; the POST does one of them.
   r.get("/adopt/plan", (c) => c.json(host.adoptPlan(c.req.query("session"))));

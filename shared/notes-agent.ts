@@ -1,0 +1,27 @@
+/** Where a Notes agent works (#184): shared by the server's plan and the confirm panel. */
+
+export const NOTES_KINDS = ["recheck", "promote"] as const;
+export type NotesKind = (typeof NOTES_KINDS)[number];
+
+export type NotesWhere =
+  /** A worktree of its own, detached at the main checkout's HEAD, with .anvi linked to the project's catalogues. */
+  | { at: "worktree"; cwd: string; project: string; base: string; catalogues: string; uncommitted: string[] }
+  /** The project's own folder, and why it could not have one of its own. */
+  | { at: "project"; cwd: string; project: string; reason: string };
+
+/**
+ * The paragraph that tells the agent where it is. Part of the prompt the panel shows in full, so
+ * the agent is told exactly what the owner read.
+ */
+export function whereParagraph(w: NotesWhere): string {
+  if (w.at === "project") return `You work in the project's own folder, ${w.cwd}: ${w.reason}.`;
+  const lines = [
+    `You work in a worktree of your own, ${w.cwd}, detached at ${w.base.slice(0, 12)} (the main checkout's last commit), not in the main checkout ${w.project}.`,
+    `Its .anvi is a link to the project's catalogues (${w.catalogues}), so the edits you make there are the real ones. Do not commit, and do not change files outside .anvi.`,
+  ];
+  if (w.uncommitted.length) {
+    const shown = w.uncommitted.slice(0, 5).join(", ") + (w.uncommitted.length > 5 ? `, and ${w.uncommitted.length - 5} more` : "");
+    lines.push(`The main checkout has ${w.uncommitted.length} uncommitted change${w.uncommitted.length === 1 ? "" : "s"} to tracked files (${shown}) that this worktree does not have; if an entry cites one of them, flag it rather than judge it.`);
+  }
+  return lines.join("\n");
+}

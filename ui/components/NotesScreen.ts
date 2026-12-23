@@ -4,13 +4,15 @@
  * oldest out-of-date entries still in use, Re-check a batch); grounding; project memory with
  * Promote. The rules live in notes-model.ts (tested); this file only builds the DOM.
  *
- * Re-check and Promote start an agent (POST /api/agents, through ui/write.ts) in the project's
- * folder. The prompt is shown in full first and the same string is what is sent. AnviDeck never
+ * Re-check and Promote start an agent (POST /api/agents/notes, through ui/write.ts) in a worktree
+ * of its own with .anvi linked, or, outside git, in the project's folder (#184). Where it works and
+ * the prompt are shown in full first, and the same string is what is sent. AnviDeck never
  * edits a catalogue or a memory note itself. All file text is set as text, never as HTML.
  */
 import { api } from "../api";
 import { write, WriteError } from "../write";
 import type { CurrencyAnswer, GtCheckAnswer, GtDocCheck, SnapshotSeries, UsageAnswer } from "../../shared/notes-types";
+import { whereParagraph, type NotesKind, type NotesWhere } from "../../shared/notes-agent";
 import type { CatalogueEntry, EntryDates, ProjectState, RoutingArchitecture } from "../../shared/types";
 import {
   KINDS,
@@ -133,15 +135,23 @@ export function NotesScreen(projectName: string | null, params: URLSearchParams)
   }
 
   // ── Starting an agent: shown first, exactly ───────────────────────────────────────────
-  function ask(title: string, prompt: string) {
-    const cwd = st.project?.path ?? "";
+  /**
+   * Starting a Notes agent (#184): where it would work is read first (GET /api/agents/notes/plan),
+   * and the panel shows that folder and the whole prompt, where-paragraph included, before
+   * anything starts. Start sends that plan back; the server refuses if it no longer holds.
+   */
+  function ask(title: string, kind: NotesKind, task: string) {
+    const folder = st.project?.path ?? "";
     const out = el("div", { class: "nt-confirm-out", "aria-live": "polite" });
     const go = el("button", { type: "button", class: "sh-btn nt-go", id: "nt-start" }, "Start agent");
+    go.disabled = true;
     const cancel = el("button", { type: "button", class: "sh-btn", id: "nt-cancel" }, "Cancel");
+    const where = el("div", { class: "sh-dim", id: "nt-where" }, folder ? "Reading where the agent would work…" : "No project folder is known, so no agent can start.");
+    const pre = el("pre", { class: "nt-prompt", id: "nt-prompt" }, task);
     confirm.replaceChildren(
       el("h3", {}, title),
-      el("div", { class: "sh-dim" }, "Nothing has started. Start agent runs one Claude Code agent (on your Claude Code login) in ", el("span", { class: "nt-mono", id: "nt-cwd" }, cwd || "(no folder)"), " and tells it exactly this:"),
-      el("pre", { class: "nt-prompt", id: "nt-prompt" }, prompt),
+      where,
+      pre,
       el("div", { class: "sh-dim" }, "AnviDeck does not change any catalogue or memory note itself; the agent does, as it would in a terminal, and asks you for anything your permission rules don't cover."),
       el("div", { class: "nt-row" }, go, cancel),
       out,
@@ -149,24 +159,43 @@ export function NotesScreen(projectName: string | null, params: URLSearchParams)
     confirm.hidden = false;
     confirm.scrollIntoView({ block: "nearest" });
     cancel.onclick = () => (confirm.hidden = true);
-    if (!cwd) go.disabled = true;
-    go.onclick = async () => {
-      go.disabled = true;
-      out.replaceChildren(el("span", { class: "sh-dim" }, "Starting…"));
-      try {
-        const a = await write<{ id: string; status: string }>("POST", "/api/agents", { cwd, prompt });
-        cancel.textContent = "Close";
-        out.replaceChildren(el("span", { class: "nt-ok" }, "Started agent ", el("b", { id: "nt-agent" }, a.id), ` (${a.status}). `),
-          el("a", { href: `#agents?agent=${encodeURIComponent(a.id)}`, id: "nt-open" }, "Open it on Agents"));
-      } catch (e) {
-        const why = e instanceof WriteError ? e.message : (e as Error).message;
-        out.replaceChildren(el("span", { class: "nt-bad" }, `Not started: ${why}`));
-        go.disabled = false;
+    if (!folder) return;
+    void getJson<NotesWhere>(`/api/agents/notes/plan?cwd=${encodeURIComponent(folder)}&kind=${kind}`).then((r) => {
+      if (!confirm.contains(where)) return; // another panel replaced this one
+      if (!r.ok) {
+        where.replaceChildren(el("span", { class: "nt-bad" }, `Not started: ${r.error}`));
+        return;
       }
-    };
+      const w = r.value;
+      const prompt = `${task}\n\n${whereParagraph(w)}`;
+      pre.textContent = prompt;
+      where.dataset.at = w.at;
+      where.replaceChildren(
+        "Nothing has started. Start agent runs one Claude Code agent (on your Claude Code login) in ",
+        el("span", { class: "nt-mono", id: "nt-cwd" }, w.cwd),
+        w.at === "worktree"
+          ? `, a worktree of its own made from ${w.base.slice(0, 12)}, not your checkout ${w.project}; its .anvi links to ${w.catalogues}. It tells the agent exactly this:`
+          : el("span", {}, " — ", el("b", { class: "nt-bad", id: "nt-own-folder" }, "the project's own folder"), `: ${w.reason}. It tells the agent exactly this:`),
+      );
+      go.disabled = false;
+      go.onclick = async () => {
+        go.disabled = true;
+        out.replaceChildren(el("span", { class: "sh-dim" }, "Starting…"));
+        try {
+          const a = await write<{ agent: { id: string; status: string } }>("POST", "/api/agents/notes", { cwd: folder, kind, where: w, prompt });
+          cancel.textContent = "Close";
+          out.replaceChildren(el("span", { class: "nt-ok" }, "Started agent ", el("b", { id: "nt-agent" }, a.agent.id), ` (${a.agent.status}) in ${w.cwd}. `),
+            el("a", { href: `#agents?agent=${encodeURIComponent(a.agent.id)}`, id: "nt-open" }, "Open it on Agents"));
+        } catch (e) {
+          const why = e instanceof WriteError ? e.message : (e as Error).message;
+          out.replaceChildren(el("span", { class: "nt-bad" }, `Not started: ${why}`));
+          go.disabled = false;
+        }
+      };
+    });
   }
 
-  const askRecheck = (b: Batch) => st.currency && ask(batchLabel(b), recheckPrompt(project, b, st.currency));
+  const askRecheck = (b: Batch) => st.currency && ask(batchLabel(b), "recheck", recheckPrompt(project, b, st.currency));
 
   // ── Painting ──────────────────────────────────────────────────────────────────────────
   function allEntries(): CatalogueEntry[] {
@@ -400,7 +429,7 @@ export function NotesScreen(projectName: string | null, params: URLSearchParams)
     for (const m of p.memory) {
       const hint = recurrenceHint(m);
       const btn = el("button", { type: "button", class: "sh-btn", "data-memory": memoryFile(m) }, "Promote");
-      btn.onclick = () => ask(`Promote ${memoryFile(m)} to the focus map?`, promotePrompt(project, m));
+      btn.onclick = () => ask(`Promote ${memoryFile(m)} to the focus map?`, "promote", promotePrompt(project, m));
       list.append(el("div", { class: "nt-mem" },
         el("span", { class: "nt-mono" }, memoryFile(m)),
         el("span", { class: "sh-dim" }, `${m.type} · ${m.description}`),
