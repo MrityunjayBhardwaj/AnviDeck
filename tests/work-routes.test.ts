@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
@@ -10,7 +10,7 @@ import { workRoutes } from "../server/routes/work";
 import { workActionRoutes } from "../server/routes/work-actions";
 import { spawnRun, type Run, type RunResult } from "../server/agents/worktree";
 import { boardItem, partOfRefs, readBoard } from "../server/readers/work";
-import { conflictsOf, pairFrom } from "../server/readers/work-conflicts";
+import { conflictsOf, pairFrom, processDir } from "../server/readers/work-conflicts";
 import { createIssue, mergePr } from "../server/work/act";
 import type { BoardResponse, PrsResponse } from "../shared/work-types";
 
@@ -463,7 +463,7 @@ describe("conflicts with other open PRs (git merge-tree, real git)", () => {
     const out = await conflictsOf(run, { repo: "acme/widget", main: r.d, heads, tmpRoot });
     expect(out.get(1)).toEqual({ state: "checked", base: { state: "clean" }, others: [{ number: 2, result: { state: "conflict", files: ["f.txt"] } }] });
     // The scratch repo holds no ref, so nothing in it can point at a pruned object.
-    expect((await spawnRun("git", ["--git-dir", join(tmpRoot, "acme__widget.git"), "for-each-ref"])).stdout).toBe("");
+    expect((await spawnRun("git", ["--git-dir", join(processDir(tmpRoot), "acme__widget.git"), "for-each-ref"])).stdout).toBe("");
   });
 
   test("a fetched head whose parent main has since pruned is checked after the scratch repo is made again (#166)", async () => {
@@ -488,7 +488,7 @@ describe("conflicts with other open PRs (git merge-tree, real git)", () => {
   test("a scratch repo made by the old clone, refs and all, is made again without them (#166)", async () => {
     const { r, run } = await withGitHub();
     const tmpRoot = scratch("work-tmp-");
-    const sr = join(tmpRoot, "acme__widget.git");
+    const sr = join(processDir(tmpRoot), "acme__widget.git");
     await spawnRun("git", ["clone", "--bare", "--shared", "--quiet", r.d, sr]);
     expect((await spawnRun("git", ["--git-dir", sr, "for-each-ref"])).stdout).not.toBe("");
     const main = { name: "main", oid: r.base };
@@ -526,6 +526,65 @@ describe("conflicts with other open PRs (git merge-tree, real git)", () => {
     const out = await conflictsOf(run, { repo: "acme/widget", main: r.d, heads: [{ number: 9, oid: "3333333333333333333333333333333333333333", base: { name: "main", oid: r.base } }], tmpRoot: scratch("work-tmp-") });
     expect((out.get(9) as { reason: string }).reason).toContain("could not fetch");
     expect(fetches).toBe(1);
+  });
+
+  test("each server process keeps its own scratch folder; a rebuild in one never touches the other's (#350)", async () => {
+    const { r, gh, g, prune } = await withGitHub();
+    await g(gh, "update-ref", "refs/pull/1/head", r.a);
+    await g(gh, "update-ref", "refs/pull/2/head", r.b);
+    // Only GitHub has the heads now, so every check fetches into its scratch repo.
+    await g(r.d, "branch", "-q", "-D", "a", "b");
+    await prune();
+    const tmpRoot = scratch("work-tmp-");
+    const child = join(scratch("work-child-"), "child.ts");
+    writeFileSync(
+      child,
+      `import { conflictsOf } from ${JSON.stringify(join(import.meta.dir, "../server/readers/work-conflicts"))};
+import { spawnRun } from ${JSON.stringify(join(import.meta.dir, "../server/agents/worktree"))};
+const [tmpRoot, main, gh, a, b, base, force] = process.argv.slice(2);
+const inits: string[] = [];
+let fetches = 0;
+const run = async (c: string, args: string[], o?: { cwd?: string }) => {
+  if (args[0] === "init") inits.push(args[args.length - 1]);
+  if (args.includes("fetch") && force === "1" && fetches++ % 2 === 0) return { code: 128, stdout: "", stderr: "fatal: bad object 1111111111111111111111111111111111111111" };
+  return spawnRun(c, args.map((x) => (x === "https://github.com/acme/widget.git" ? "file://" + gh : x)), o);
+};
+const heads = [{ number: 1, oid: a, base: { name: "main", oid: base } }, { number: 2, oid: b, base: { name: "main", oid: base } }];
+const states: string[] = [];
+for (let i = 0; i < 4; i++) for (const [n, v] of await conflictsOf(run, { repo: "acme/widget", main, heads, tmpRoot })) states.push(n + ":" + v.state);
+console.log(JSON.stringify({ pid: process.pid, inits, states }));
+`,
+    );
+    const go = (force: string) => {
+      const p = Bun.spawn(["bun", child, tmpRoot, r.d, gh, r.a, r.b, r.base, force], { stdout: "pipe", stderr: "pipe" });
+      return p.exited.then(async () => JSON.parse((await new Response(p.stdout).text()).trim()) as { pid: number; inits: string[]; states: string[] });
+    };
+    const [rebuilds, steady] = await Promise.all([go("1"), go("0")]);
+    expect(rebuilds.inits.length).toBe(2); // made, then made again once after the "bad object" fetch
+    expect(new Set(rebuilds.inits)).toEqual(new Set([join(processDir(tmpRoot, rebuilds.pid), "acme__widget.git")]));
+    expect(steady.inits).toEqual([join(processDir(tmpRoot, steady.pid), "acme__widget.git")]);
+    expect(rebuilds.states).toEqual(Array(4).fill(["1:checked", "2:checked"]).flat());
+    expect(steady.states).toEqual(Array(4).fill(["1:checked", "2:checked"]).flat());
+  });
+
+  test("a folder of a server that has ended is removed; a running one's (another user's too), and anything else, is kept (#350)", async () => {
+    const r = await conflictRepo();
+    const tmpRoot = scratch("work-tmp-");
+    const ended = Bun.spawn(["true"]);
+    await ended.exited;
+    const running = Bun.spawn(["sleep", "30"]);
+    try {
+      // pid 1 runs as root: asking it with signal 0 gets EPERM, which still means it runs.
+      for (const d of [`pid-${ended.pid}`, `pid-${running.pid}`, "pid-1", "pid-abc", "acme__widget.git"]) mkdirSync(join(tmpRoot, d, "objects"), { recursive: true });
+      writeFileSync(join(tmpRoot, "notes.txt"), "x");
+      const main = { name: "main", oid: r.base };
+      const out = await conflictsOf(spawnRun, { repo: "acme/widget", main: r.d, heads: [{ number: 1, oid: r.a, base: main }], tmpRoot });
+      expect(out.get(1)).toMatchObject({ state: "checked" });
+      const left = readdirSync(tmpRoot).sort();
+      expect(left).toEqual(["acme__widget.git", "notes.txt", "pid-1", "pid-abc", `pid-${process.pid}`, `pid-${running.pid}`].sort());
+    } finally {
+      running.kill();
+    }
   });
 
   test("merge-tree's exit code decides: 0 clean, 1 conflict with its files, anything else unchecked", () => {

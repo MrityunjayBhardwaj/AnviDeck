@@ -59,6 +59,12 @@ const ALLOWED: { file: string; call: string; count: number; why: string }[] = [
   },
   {
     file: "work-conflicts.ts",
+    call: "rmSync(join(root, e), { recursive: true, force: true })",
+    count: 1,
+    why: "removes a pid-N folder under ANVIDECK_WORK_TMP whose server process has ended (#350); a folder whose process still runs, and anything not named pid-N, is left alone",
+  },
+  {
+    file: "work-conflicts.ts",
     call: 'writeFileSync(join(scratch, "objects", "info", "alternates"), `${join(objs.stdout.trim(), "objects")}\\n`)',
     count: 1,
     why: "the scratch repo's alternates file, naming the main checkout's objects so they are borrowed and not copied; written inside the scratch repo, never the project",
