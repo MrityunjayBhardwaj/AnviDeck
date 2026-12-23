@@ -426,6 +426,108 @@ describe("conflicts with other open PRs (git merge-tree, real git)", () => {
     expect((out.get(9) as { reason: string }).reason).toContain("could not fetch");
   });
 
+  /**
+   * #166: a stand-in for GitHub (a clone of the "main" repo carrying refs/pull/N/head) and a run
+   * that sends the scratch repo's fetch of https://github.com/acme/widget.git to it instead.
+   */
+  async function withGitHub() {
+    const r = await conflictRepo();
+    const gh = scratch("work-gh-");
+    const g = async (dir: string, ...a: string[]) => {
+      const x = await spawnRun("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", ...a]);
+      if (x.code !== 0) throw new Error(x.stderr);
+      return x.stdout.trim();
+    };
+    await g(gh, "clone", "-q", "--mirror", r.d, ".");
+    const run: Run = async (cmd, args, opts) => {
+      return spawnRun(cmd, args.map((a) => (a === "https://github.com/acme/widget.git" ? `file://${gh}` : a)), opts);
+    };
+    const prune = async () => {
+      await g(r.d, "reflog", "expire", "--expire=now", "--all");
+      await g(r.d, "gc", "-q", "--prune=now");
+    };
+    return { r, gh, g, run, prune };
+  }
+
+  test("a branch the main checkout deletes and prunes does not break later checks (#166)", async () => {
+    const { r, gh, g, run, prune } = await withGitHub();
+    const tmpRoot = scratch("work-tmp-");
+    const main = { name: "main", oid: r.base };
+    const heads = [{ number: 1, oid: r.a, base: main }, { number: 2, oid: r.b, base: main }];
+    await g(gh, "update-ref", "refs/pull/1/head", r.a);
+    await g(gh, "update-ref", "refs/pull/2/head", r.b);
+    expect((await conflictsOf(run, { repo: "acme/widget", main: r.d, heads, tmpRoot })).get(1)).toMatchObject({ state: "checked" });
+    // main deletes a (its PR is still open on GitHub) and prunes it; b has to be fetched too now.
+    await g(r.d, "branch", "-q", "-D", "a", "b");
+    await prune();
+    const out = await conflictsOf(run, { repo: "acme/widget", main: r.d, heads, tmpRoot });
+    expect(out.get(1)).toEqual({ state: "checked", base: { state: "clean" }, others: [{ number: 2, result: { state: "conflict", files: ["f.txt"] } }] });
+    // The scratch repo holds no ref, so nothing in it can point at a pruned object.
+    expect((await spawnRun("git", ["--git-dir", join(tmpRoot, "acme__widget.git"), "for-each-ref"])).stdout).toBe("");
+  });
+
+  test("a fetched head whose parent main has since pruned is checked after the scratch repo is made again (#166)", async () => {
+    const { r, gh, g, run, prune } = await withGitHub();
+    const tmpRoot = scratch("work-tmp-");
+    // PR 7 is stacked on branch c, which GitHub and main both have, so the fetch does not send c's commit.
+    const w = scratch("work-wt-");
+    await g(w, "clone", "-q", gh, ".");
+    await g(w, "checkout", "-q", "-b", "p7", r.c);
+    writeFileSync(join(w, "h.txt"), "h\n");
+    await g(w, "add", ".");
+    await g(w, "commit", "-q", "-m", "p7");
+    const p7 = await g(w, "rev-parse", "HEAD");
+    await g(w, "push", "-q", "origin", `${p7}:refs/pull/7/head`);
+    const heads = [{ number: 7, oid: p7, base: { name: "main", oid: r.base } }];
+    expect((await conflictsOf(run, { repo: "acme/widget", main: r.d, heads, tmpRoot })).get(7)).toEqual({ state: "checked", base: { state: "clean" }, others: [] });
+    await g(r.d, "branch", "-q", "-D", "c");
+    await prune();
+    expect((await conflictsOf(run, { repo: "acme/widget", main: r.d, heads, tmpRoot })).get(7)).toEqual({ state: "checked", base: { state: "clean" }, others: [] });
+  });
+
+  test("a scratch repo made by the old clone, refs and all, is made again without them (#166)", async () => {
+    const { r, run } = await withGitHub();
+    const tmpRoot = scratch("work-tmp-");
+    const sr = join(tmpRoot, "acme__widget.git");
+    await spawnRun("git", ["clone", "--bare", "--shared", "--quiet", r.d, sr]);
+    expect((await spawnRun("git", ["--git-dir", sr, "for-each-ref"])).stdout).not.toBe("");
+    const main = { name: "main", oid: r.base };
+    const out = await conflictsOf(run, { repo: "acme/widget", main: r.d, heads: [{ number: 1, oid: r.a, base: main }], tmpRoot });
+    expect(out.get(1)).toMatchObject({ state: "checked" });
+    expect((await spawnRun("git", ["--git-dir", sr, "for-each-ref"])).stdout).toBe("");
+  });
+
+  test("a missing object that a fresh scratch repo does not cure is unchecked after one rebuild, never a loop (#166)", async () => {
+    const { r } = await withGitHub();
+    let fetches = 0;
+    const run: Run = async (cmd, args, opts) => {
+      if (args.includes("fetch")) {
+        fetches++;
+        return fail("fatal: bad object 1111111111111111111111111111111111111111", 128);
+      }
+      return spawnRun(cmd, args, opts);
+    };
+    const out = await conflictsOf(run, { repo: "acme/widget", main: r.d, heads: [{ number: 9, oid: "3333333333333333333333333333333333333333", base: { name: "main", oid: r.base } }], tmpRoot: scratch("work-tmp-") });
+    expect(out.get(9)).toMatchObject({ state: "unchecked" });
+    expect((out.get(9) as { reason: string }).reason).toContain("made again");
+    expect(fetches).toBe(2);
+  });
+
+  test("a fetch that fails for another reason (no login) is not retried", async () => {
+    const { r } = await withGitHub();
+    let fetches = 0;
+    const run: Run = async (cmd, args, opts) => {
+      if (args.includes("fetch")) {
+        fetches++;
+        return fail("fatal: could not read Username for 'https://github.com'", 128);
+      }
+      return spawnRun(cmd, args, opts);
+    };
+    const out = await conflictsOf(run, { repo: "acme/widget", main: r.d, heads: [{ number: 9, oid: "3333333333333333333333333333333333333333", base: { name: "main", oid: r.base } }], tmpRoot: scratch("work-tmp-") });
+    expect((out.get(9) as { reason: string }).reason).toContain("could not fetch");
+    expect(fetches).toBe(1);
+  });
+
   test("merge-tree's exit code decides: 0 clean, 1 conflict with its files, anything else unchecked", () => {
     expect(pairFrom({ code: 0, stdout: "tree\n", stderr: "" })).toEqual({ state: "clean" });
     expect(pairFrom({ code: 1, stdout: "tree\na.ts\nb.ts\na.ts\n", stderr: "" })).toEqual({ state: "conflict", files: ["a.ts", "b.ts"] });
