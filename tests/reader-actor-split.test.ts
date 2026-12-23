@@ -51,6 +51,18 @@ const ALLOWED: { file: string; call: string; count: number; why: string }[] = [
     count: 1,
     why: "removes that run's own TMPDIR when the run ends, including a git archive left by a run stopped at the time limit; never anything outside TMP_ROOT",
   },
+  {
+    file: "work-conflicts.ts",
+    call: "rmSync(scratch, { recursive: true, force: true })",
+    count: 1,
+    why: "removes Work's own scratch repo under ANVIDECK_WORK_TMP to make it again, when git reports a missing object in it or it still carries refs from the old clone (#166); never the project",
+  },
+  {
+    file: "work-conflicts.ts",
+    call: 'writeFileSync(join(scratch, "objects", "info", "alternates"), `${join(objs.stdout.trim(), "objects")}\\n`)',
+    count: 1,
+    why: "the scratch repo's alternates file, naming the main checkout's objects so they are borrowed and not copied; written inside the scratch repo, never the project",
+  },
 ];
 
 /**
@@ -72,9 +84,9 @@ export function spawnWritesIn(src: string): string[] {
 const ALLOWED_SPAWN: { file: string; literal: string; count: number; why: string }[] = [
   {
     file: "work-conflicts.ts",
-    literal: '"clone"',
+    literal: '"init"',
     count: 1,
-    why: "makes the scratch bare repo for Work's conflict check under ANVIDECK_WORK_TMP (git clone --bare --shared of the main checkout); the project's repository is not written",
+    why: "makes the scratch bare repo for Work's conflict check under ANVIDECK_WORK_TMP (git init --bare, borrowing the main checkout's objects through an alternates file, with no ref of its own, #166); the project's repository is not written",
   },
   {
     file: "work-conflicts.ts",
