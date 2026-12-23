@@ -1,4 +1,4 @@
-import { existsSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Run } from "./repo";
 import type { PairResult, PrConflicts } from "../../shared/work-types";
@@ -9,7 +9,8 @@ import type { PairResult, PrConflicts } from "../../shared/work-types";
  * every other open PR's head.
  *
  * The commits are fetched into a scratch bare repository under ANVIDECK_WORK_TMP (default
- * /private/tmp/claude-501/anvideck-work), made once per repo with `git init --bare` and an
+ * /private/tmp/claude-501/anvideck-work), in a folder of this process's own (`pid-N`, #350), made
+ * once per repo with `git init --bare` and an
  * objects/info/alternates file naming the project's main checkout's objects, so it borrows those
  * objects and fetches only what is missing. Nothing is written into the project's repository: no
  * ref, no FETCH_HEAD, no object. Fetches name their refspecs without a destination, so only the
@@ -24,6 +25,43 @@ import type { PairResult, PrConflicts } from "../../shared/work-types";
  */
 
 export const WORK_TMP = process.env.ANVIDECK_WORK_TMP ?? "/private/tmp/claude-501/anvideck-work";
+
+/**
+ * This process's own folder under the scratch root (#350). The desktop app's sidecar and a dev
+ * server share ANVIDECK_WORK_TMP by default, and `serial` below keeps checks apart only within
+ * one process; with a folder each, one server making its scratch repo again cannot pull objects
+ * out from under the other's fetch or merge-tree.
+ */
+export function processDir(root: string, pid = process.pid): string {
+  return join(root, `pid-${pid}`);
+}
+
+/** Whether a process is still running: signal 0 only asks, it sends nothing. */
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * Once per root per process: remove the pid-N folders of processes that have ended, so folders do
+ * not pile up across restarts. A folder whose process still runs is kept, whoever runs it; a
+ * reused pid only keeps a stale folder. Anything else under the root is left alone, including a
+ * <repo>.git made by a build from before #350, which may still be in use.
+ */
+const swept = new Set<string>();
+function sweep(root: string): void {
+  if (swept.has(root)) return;
+  swept.add(root);
+  if (!existsSync(root)) return;
+  for (const e of readdirSync(root)) {
+    const m = /^pid-(\d+)$/.exec(e);
+    if (m && Number(m[1]) !== process.pid && !alive(Number(m[1]))) rmSync(join(root, e), { recursive: true, force: true });
+  }
+}
 
 const said = (r: { stderr: string; stdout: string; code: number }) => (r.stderr || r.stdout).trim().slice(0, 300) || `exit ${r.code}`;
 
@@ -75,7 +113,9 @@ export const MISSING_OBJECT = /bad object|could not read [0-9a-f]{7,}|did not se
  */
 export async function conflictsOf(run: Run, inp: ConflictInput): Promise<Map<number, PrConflicts>> {
   if (!inp.heads.length) return new Map();
-  const scratch = join(inp.tmpRoot ?? WORK_TMP, `${inp.repo.replace("/", "__")}.git`);
+  const root = inp.tmpRoot ?? WORK_TMP;
+  sweep(root);
+  const scratch = join(processDir(root), `${inp.repo.replace("/", "__")}.git`);
   const first = await check(run, inp, scratch, false);
   if (first !== "broken") return first;
   const again = await check(run, inp, scratch, true);
