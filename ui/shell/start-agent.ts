@@ -26,6 +26,7 @@ interface Plan {
 interface Started extends Plan {
   agent: { id: string; status: string };
   links: Link[];
+  ignored?: string;
   anviCheck: { state: string; reason?: string; missing: string[]; differs: { kind: string; have: string; target: string }[] };
   board: { state: string; board?: string; reason?: string };
 }
@@ -131,6 +132,7 @@ export function createStartAgent(deps: StartAgentDeps): { open: (project: string
           el("a", { href: `/agent-host#${r.agent.id}`, id: "sa-watch" }, "Watch it on the agent host page")),
         ...planLines(r),
         ...links,
+        ...(r.ignored ? [el("div", { id: "sa-ignored" }, `git status: ${r.ignored}`)] : []),
         el("div", { id: "sa-anvi" }, anvi),
         el("div", { id: "sa-board" }, board),
       );

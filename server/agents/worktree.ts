@@ -1,7 +1,7 @@
 import { outputNeverEnded, readProcess } from "../child-output";
-import { appendFileSync, existsSync, lstatSync, readFileSync, readlinkSync, symlinkSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, symlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { existingDirs } from "../../shared/anvi-paths";
 
 /**
@@ -258,15 +258,8 @@ export async function linkKnowledge(run: Run, main: string, worktree: string): P
     const ignored = (await run("git", ["-C", worktree, "check-ignore", "-q", "--", kind])).code === 0;
     let excluded = "";
     if (!ignored) {
-      const common = await git(run, worktree, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-      const exclude = join(common, "info", "exclude");
-      const line = `/${kind}`;
-      const has = existsSync(exclude) && readFileSync(exclude, "utf8").split("\n").includes(line);
-      if (!has) {
-        const text = existsSync(exclude) ? readFileSync(exclude, "utf8") : "";
-        appendFileSync(exclude, `${text && !text.endsWith("\n") ? "\n" : ""}${line}\n`);
-      }
-      excluded = `; added ${line} to ${exclude} so git does not show the link as a new file`;
+      const exclude = await excludeLine(run, worktree, `/${kind}`);
+      excluded = `; added /${kind} to ${exclude} so git does not show the link as a new file`;
     }
     const resolvesTo = existsSync(path) ? real(path) : undefined;
     out.push({
@@ -275,6 +268,39 @@ export async function linkKnowledge(run: Run, main: string, worktree: string): P
     });
   }
   return out;
+}
+
+/** Add `line` to the repository's shared info/exclude (never its .gitignore) unless it is there; returns the file. */
+async function excludeLine(run: Run, cwd: string, line: string): Promise<string> {
+  const common = await git(run, cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  const exclude = join(common, "info", "exclude");
+  const text = existsSync(exclude) ? readFileSync(exclude, "utf8") : "";
+  if (!text.split("\n").includes(line)) {
+    mkdirSync(dirname(exclude), { recursive: true });
+    appendFileSync(exclude, `${text && !text.endsWith("\n") ? "\n" : ""}${line}\n`);
+  }
+  return exclude;
+}
+
+/**
+ * Keep an agent's worktree out of the main checkout's `git status` (#353). AnviDeck makes it inside
+ * the project, under `.claude/worktrees/`; a project whose ignore rules don't cover that folder then
+ * lists `?? .claude/`, and `git add -A` there would add the worktree as an embedded repository.
+ * When git does not already ignore it, the worktree's parent folder (`/.claude/worktrees/`) is added
+ * to the repository's shared info/exclude, as linkKnowledge does for its links. Never throws: what
+ * it did, or why it could not, comes back as a note.
+ */
+export async function ignoreWorktree(run: Run, main: string, worktree: string): Promise<string> {
+  const rel = relative(main, worktree);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return `${worktree} is not inside ${main}; nothing to ignore`;
+  try {
+    if ((await run("git", ["-C", main, "check-ignore", "-q", "--", rel])).code === 0) return `git already ignores ${rel}`;
+    const line = `/${dirname(rel)}/`;
+    const exclude = await excludeLine(run, main, line);
+    return `added ${line} to ${exclude} so the main checkout does not list the worktree`;
+  } catch (e) {
+    return `could not tell git to ignore ${rel}: ${(e as Error).message}`;
+  }
 }
 
 /** What anvi's own resolver says a worktree is still missing, or why it could not be asked. */
