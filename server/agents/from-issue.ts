@@ -17,6 +17,7 @@ import {
   dirtyOnBase,
   git,
   githubRepoOf,
+  ignoreWorktree,
   linkKnowledge,
   mainCheckout,
   spawnRun,
@@ -97,6 +98,8 @@ export interface Plan {
 export interface Started extends Plan {
   agent: AgentView;
   links: LinkResult[];
+  /** Whether the main checkout's git status is kept free of the worktree, and how (#353). */
+  ignored: string;
   anviCheck: AnviLinkCheck;
   board: BoardResult;
   prompt: string;
@@ -293,6 +296,7 @@ export class FromIssue {
     let links: LinkResult[];
     let agent: AgentView;
     let prompt: string;
+    const ignored = await ignoreWorktree(this.run, p.main, p.worktree);
     try {
       links = await linkKnowledge(this.run, p.main, p.worktree);
       prompt = buildIssuePrompt({
@@ -331,7 +335,7 @@ export class FromIssue {
       state: "not moved" as const,
       reason: `the board step failed after the agent started: ${(e as Error).message}`,
     }));
-    return { ...p, agent, links, anviCheck, board, prompt };
+    return { ...p, agent, links, ignored, anviCheck, board, prompt };
   }
 }
 
