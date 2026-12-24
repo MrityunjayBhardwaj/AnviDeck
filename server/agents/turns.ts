@@ -78,9 +78,10 @@ export class AgentTurns {
 
   /**
    * Why nothing may put this agent's folder back now (`why`, or null), and what works in a folder
-   * above it (`warnings`: allowed, but named in the preview).
+   * above it (`warnings`: allowed, but named in the preview). Also asked before a Notes agent's
+   * worktree is removed (#354), which discards the folder as surely as an Undo puts it back.
    */
-  private busy(a: AgentView): { why: string | null; warnings: string[] } {
+  busy(a: AgentView): { why: string | null; warnings: string[] } {
     const warnings: string[] = [];
     // Checkpoints are of its own folder only (#305): what it changed in an extra folder stays.
     if (a.extraDirs?.length) warnings.push(`Undo puts back only ${a.cwd}: its extra folders (${a.extraDirs.join(", ")}) are not in its checkpoints, so what it changed there stays`);

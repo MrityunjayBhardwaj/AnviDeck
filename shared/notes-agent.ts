@@ -25,3 +25,19 @@ export function whereParagraph(w: NotesWhere): string {
   }
   return lines.join("\n");
 }
+
+/** A Notes agent's worktree folder, as NotesAgent names it: `<project>/.claude/worktrees/notes-<kind>-<YYYYMMDD-HHMMSS>`. */
+export const NOTES_WORKTREE = /^(.+)\/\.claude\/worktrees\/notes-(recheck|promote)-\d{8}-\d{6}$/;
+
+/** What Remove its worktree would do for a finished Notes agent (#354), or why it is not offered. */
+export type NotesWorktreePlan =
+  | { ok: true; agentId: string; worktree: string; project: string; head: string; catalogues: string | null; warnings: string[] }
+  | { ok: false; refusal: string; why: string; changes?: string[]; commits?: string[] };
+
+export interface NotesWorktreeRemoved {
+  removed: true;
+  worktree: string;
+  /** The project's catalogues the worktree's .anvi linked to, read back after the removal. */
+  catalogues: string | null;
+  cataloguesKept: boolean;
+}

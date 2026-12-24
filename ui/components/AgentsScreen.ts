@@ -24,6 +24,7 @@ import { adoptPanel } from "./AdoptPanel";
 import { adoptedText } from "../../shared/agent-adopt";
 import { type NotifyKind, type NotifyRead } from "../../shared/notifications";
 import type { PushAnswer, PushPlanAnswer } from "../../shared/push-pr-types";
+import { NOTES_WORKTREE, type NotesWorktreePlan, type NotesWorktreeRemoved } from "../../shared/notes-agent";
 import { agentRequests, keepCardsOf } from "./PermissionRequests";
 import { keepModeControlsOf, modeControl } from "./ModeControl";
 import { keepModelControlsOf, modelControl } from "./ModelControl";
@@ -894,7 +895,68 @@ function controls(a: HostAgent, out: HTMLElement): HTMLElement {
     push.onclick = () => void pushPanel(a, out);
     box.append(push);
   }
+  // A finished Notes agent's worktree holds nothing its edits need (they went through .anvi): remove it (#354).
+  if (!a.runsElsewhere && !a.running && NOTES_WORKTREE.test(a.cwd)) {
+    const rm = held(el("button", "aw-btn sm", "Remove its worktree…"), `${a.id}|notes-wt`);
+    rm.dataset.act = "notes-worktree";
+    rm.title = "Show what would be removed, then remove the worktree with git (never forced) when you confirm";
+    rm.onclick = () => void notesWorktreePanel(a, out);
+    box.append(rm);
+  }
   return box;
+}
+
+/**
+ * Remove a Notes agent's worktree (#354): read what pressing would do, show it, and remove only on
+ * the second press, sending the folder shown. Refusals name the changes or commits that stop it.
+ */
+async function notesWorktreePanel(a: HostAgent, out: HTMLElement): Promise<void> {
+  out.className = "aw-composer-out aw-note";
+  out.textContent = "Reading the worktree…";
+  let p: NotesWorktreePlan;
+  try {
+    const res = await fetch(`/api/agents/${encodeURIComponent(a.id)}/notes-worktree`);
+    p = (await res.json()) as NotesWorktreePlan;
+    if (!res.ok) throw new Error((p as unknown as { error?: string }).error ?? `status ${res.status}`);
+  } catch (e) {
+    out.className = "aw-composer-out aw-err";
+    out.textContent = `Could not read the worktree: ${(e as Error).message}`;
+    return;
+  }
+  if (!p.ok) {
+    out.className = "aw-composer-out aw-err";
+    out.textContent = `Not removed: ${p.why}`;
+    return;
+  }
+  const plan = p;
+  const go = el("button", "aw-btn sm", "Remove the worktree");
+  go.dataset.act = "notes-worktree-confirm";
+  const said = el("div", "aw-note");
+  const panel = el(
+    "div",
+    "aw-push",
+    el("div", "", `Removes ${plan.worktree}, detached at ${plan.head.slice(0, 7)}, from ${plan.project} with git worktree remove (not forced). It has no changed or untracked files and no commits of its own.`),
+    el("div", "aw-note", plan.catalogues ? `Its .anvi is a link: the project's catalogues at ${plan.catalogues} stay as they are.` : "It has no .anvi link."),
+    ...plan.warnings.map((w) => el("div", "aw-note", w)),
+    el("div", "", go, " ", said),
+  );
+  panel.dataset.worktree = plan.worktree;
+  out.className = "aw-composer-out";
+  out.replaceChildren(panel);
+  go.onclick = () => void S.busy.once(`${a.id}|notes-wt`, async () => {
+    go.disabled = true;
+    said.className = "aw-note";
+    said.textContent = "Removing…";
+    try {
+      const r = await write<NotesWorktreeRemoved>("POST", `/api/agents/${encodeURIComponent(a.id)}/notes-worktree/remove`, { worktree: plan.worktree });
+      said.className = r.cataloguesKept ? "aw-ok" : "aw-err";
+      said.textContent = `Removed ${r.worktree}. ${r.catalogues ? (r.cataloguesKept ? `The catalogues at ${r.catalogues} are still there.` : `${r.catalogues} cannot be found now: look at it before anything else.`) : ""}`;
+    } catch (e) {
+      go.disabled = false;
+      said.className = "aw-err";
+      said.textContent = `Refused: ${(e as Error).message}`;
+    }
+  }, paint);
 }
 
 /**
