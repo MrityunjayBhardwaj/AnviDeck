@@ -80,7 +80,8 @@ function setup(o: { cap?: number; claude?: ClaudeBinary | null } = {}) {
     return spawnRun(cmd, args, opts);
   };
   let t = new Date(2026, 11, 23, 9, 30, 0);
-  const notes = new NotesAgent(h, { run, linkCheck: async () => ({ state: "asked", missing: [], differs: [] }), now: () => t });
+  // The checkpoint hook is looked for in a home of its own (#361), never this machine's settings.
+  const notes = new NotesAgent(h, { run, linkCheck: async () => ({ state: "asked", missing: [], differs: [] }), now: () => t, hookHome: scratch("notes-home-") });
   return { h, started, notes, calls, tick: () => (t = new Date(t.getTime() + 1000)) };
 }
 

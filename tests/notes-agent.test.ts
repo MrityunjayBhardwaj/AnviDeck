@@ -80,7 +80,8 @@ function setup(o: { cap?: number; claude?: ClaudeBinary | null } = {}) {
     return spawnRun(cmd, args, opts);
   };
   let t = new Date(2026, 11, 23, 9, 30, 0);
-  const notes = new NotesAgent(h, { run, linkCheck: async () => ({ state: "asked", missing: [], differs: [] }), now: () => t });
+  // The checkpoint hook is looked for in a home of its own (#361), never this machine's settings.
+  const notes = new NotesAgent(h, { run, linkCheck: async () => ({ state: "asked", missing: [], differs: [] }), now: () => t, hookHome: scratch("notes-home-") });
   return { h, started, notes, calls, tick: () => (t = new Date(t.getTime() + 1000)) };
 }
 
@@ -105,7 +106,7 @@ describe("a Notes agent's own folder (#184)", () => {
     const head = await sh(p.main, "rev-parse", "HEAD");
     const branchesBefore = await sh(p.main, "branch", "--format=%(refname:short)");
     const w = await s.notes.plan({ cwd: p.main, kind: "recheck" });
-    expect(w).toEqual({ at: "worktree", cwd: join(p.main, ".claude", "worktrees", "notes-recheck-20261223-093000"), project: p.main, base: head, catalogues: p.store, uncommitted: [] });
+    expect(w).toEqual({ at: "worktree", cwd: join(p.main, ".claude", "worktrees", "notes-recheck-20261223-093000"), project: p.main, base: head, catalogues: p.store, uncommitted: [], autoCommit: { state: "none", why: expect.stringContaining("are not in the store the hook commits") } });
 
     const r = await s.notes.start({ cwd: p.main, kind: "recheck", where: w, prompt: promptFor(w) });
     expect(r.agent.cwd).toBe(w.cwd);

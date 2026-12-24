@@ -693,6 +693,8 @@ export interface HostAgent {
   sessionShared?: SessionShared;
   /** Rewind to here (#310): its next resume goes on from the end of this checkpoint's turn. */
   rewind?: PendingRewind;
+  /** A Notes agent's repositories at its start (#359): present when its card can say what was committed since. */
+  notesStart?: { at: string };
   pendingPermissions: { requestId: string; toolName: string; input: Record<string, unknown>; askedAt: string; decisionReason?: string; blockedPath?: string; toolUseId?: string; subagent?: { id: string; type?: string; description?: string } }[];
 }
 

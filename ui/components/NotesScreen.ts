@@ -12,7 +12,7 @@
 import { api } from "../api";
 import { write, WriteError } from "../write";
 import type { CurrencyAnswer, GtCheckAnswer, GtDocCheck, SnapshotSeries, UsageAnswer } from "../../shared/notes-types";
-import { whereParagraph, type NotesKind, type NotesWhere } from "../../shared/notes-agent";
+import { autoCommitText, whereParagraph, type NotesKind, type NotesWhere } from "../../shared/notes-agent";
 import type { CatalogueEntry, EntryDates, ProjectState, RoutingArchitecture } from "../../shared/types";
 import {
   KINDS,
@@ -177,6 +177,9 @@ export function NotesScreen(projectName: string | null, params: URLSearchParams)
           ? `, a worktree of its own made from ${w.base.slice(0, 12)}, not your checkout ${w.project}; its .anvi links to ${w.catalogues}. It tells the agent exactly this:`
           : el("span", {}, " — ", el("b", { class: "nt-bad", id: "nt-own-folder" }, "the project's own folder"), `: ${w.reason}. It tells the agent exactly this:`),
       );
+      // Whether anvi's checkpoint hook will commit and push its edits (#361): said before it starts.
+      const hook = autoCommitText(w.autoCommit);
+      if (hook) where.after(el("div", { class: hook.tone === "bad" ? "nt-bad" : "sh-dim", id: "nt-autocommit", "data-state": w.autoCommit?.state ?? "" }, hook.text));
       go.disabled = false;
       go.onclick = async () => {
         go.disabled = true;
