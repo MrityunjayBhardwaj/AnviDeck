@@ -42,6 +42,8 @@ async function project(o: { git?: boolean; trackAnvi?: boolean } = {}) {
     await sh(main, "init", "-q", "-b", "main");
     await sh(main, "config", "user.email", "t@example.com");
     await sh(main, "config", "user.name", "t");
+    // This machine's global ignore rules must not decide what the tests see (#353).
+    await sh(main, "config", "core.excludesFile", "/dev/null");
     if (o.trackAnvi) {
       mkdirSync(join(main, ".anvi"));
       writeFileSync(join(main, ".anvi", "vyapti.md"), "# tracked\n");
@@ -120,6 +122,10 @@ describe("a Notes agent's own folder (#184)", () => {
     expect(readFileSync(join(p.store, "vyapti.md"), "utf8")).toContain("VALIDATED");
     // git in the worktree does not show the link as a new file.
     expect(await sh(w.cwd, "status", "--porcelain")).toBe("");
+    // Nor does the main checkout list the worktree (#353): info/exclude, and no .gitignore is made.
+    expect(await sh(p.main, "status", "--porcelain")).toBe("");
+    expect(r.ignored).toContain("added /.claude/worktrees/");
+    expect(existsSync(join(p.main, ".gitignore"))).toBe(false);
     s.h.stopAll("test over");
   });
 
@@ -220,6 +226,7 @@ describe("a Notes agent's own folder (#184)", () => {
     const r = await s.notes.start({ cwd: p.main, kind: "recheck", where: w, prompt: promptFor(w) });
     expect(r.agent.cwd).toBe(p.main);
     expect(r.agent.prompt).toContain("You work in the project's own folder");
+    expect(r.ignored).toBe("no worktree is made");
     s.h.stopAll("test over");
   });
 

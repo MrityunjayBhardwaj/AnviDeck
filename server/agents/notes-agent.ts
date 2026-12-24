@@ -5,7 +5,7 @@ import type { NotesKind, NotesWhere } from "../../shared/notes-agent";
 import { NOTES_KINDS, whereParagraph } from "../../shared/notes-agent";
 import { HostError, type AgentHost, type AgentView } from "./host";
 import { real } from "../readers/repo";
-import { anviLinkCheck, linkKnowledge, spawnRun, type AnviLinkCheck, type LinkResult, type Run } from "./worktree";
+import { anviLinkCheck, ignoreWorktree, linkKnowledge, spawnRun, type AnviLinkCheck, type LinkResult, type Run } from "./worktree";
 
 /**
  * Where a Notes agent (Re-check a batch, Promote; #89) works, and starting it there (#184).
@@ -32,6 +32,8 @@ export interface NotesStarted {
   agent: AgentView;
   where: NotesWhere;
   links: LinkResult[];
+  /** Whether the main checkout's git status is kept free of the worktree, and how (#353). */
+  ignored: string;
   anviCheck: AnviLinkCheck;
 }
 
@@ -112,7 +114,7 @@ export class NotesAgent {
     if (now.at === "project") {
       if (shown.at !== "project" || shown.cwd !== now.cwd) throw refuse(409, "plan-changed", `the panel showed ${shown.cwd ?? "no folder"}, but the agent would now work in ${now.cwd} (${now.reason}); read it again`);
       tells(now);
-      return { agent: this.host.start({ cwd: now.cwd, ...agentReq }), where: now, links: [], anviCheck: { state: "not checked", reason: "the agent works in the project's own folder", missing: [], differs: [] } };
+      return { agent: this.host.start({ cwd: now.cwd, ...agentReq }), where: now, links: [], ignored: "no worktree is made", anviCheck: { state: "not checked", reason: "the agent works in the project's own folder", missing: [], differs: [] } };
     }
     // The folder's name carries the time it was planned: the one shown is used, if it is still free.
     const want = typeof shown.cwd === "string" ? shown.cwd : "";
@@ -130,6 +132,7 @@ export class NotesAgent {
       const where: NotesWhere = { ...now, cwd: want };
       let links: LinkResult[] = [];
       let agent: AgentView;
+      const ignored = await ignoreWorktree(this.run, now.project, want);
       try {
         links = await linkKnowledge(this.run, now.project, want);
         const a = links.find((l) => l.kind === ".anvi");
@@ -143,7 +146,7 @@ export class NotesAgent {
         throw e;
       }
       const anviCheck = await this.linkCheck(this.run, want).catch((e: unknown) => ({ state: "not checked" as const, reason: `the link check failed: ${(e as Error).message}`, missing: [], differs: [] }));
-      return { agent, where, links, anviCheck };
+      return { agent, where, links, ignored, anviCheck };
     } finally {
       this.inFlight.delete(want);
     }

@@ -37,7 +37,7 @@ const sh = async (cwd: string, ...args: string[]) => {
  * `.anvi` a symlink into a store folder outside the repo, and `ref` either tracked (as in
  * AnviDeck itself) or a symlink like `.anvi`.
  */
-async function repo(opts: { ref?: "tracked" | "linked" | "none"; ignoreAnvi?: boolean } = {}) {
+async function repo(opts: { ref?: "tracked" | "linked" | "none"; ignoreAnvi?: boolean; ignoreClaude?: boolean } = {}) {
   const root = scratch();
   const main = join(root, "widget");
   const store = join(root, "store", "widget");
@@ -48,9 +48,11 @@ async function repo(opts: { ref?: "tracked" | "linked" | "none"; ignoreAnvi?: bo
   await sh(main, "init", "-q", "-b", "main");
   await sh(main, "config", "user.email", "t@example.com");
   await sh(main, "config", "user.name", "t");
+  // This machine's global ignore rules must not decide what the tests see (#353).
+  await sh(main, "config", "core.excludesFile", "/dev/null");
   await sh(main, "remote", "add", "origin", "https://github.com/acme/widget.git");
   writeFileSync(join(main, "README.md"), "hello\n");
-  writeFileSync(join(main, ".gitignore"), opts.ignoreAnvi ? ".anvi\n" : "node_modules/\n");
+  writeFileSync(join(main, ".gitignore"), (opts.ignoreAnvi ? ".anvi\n" : "node_modules/\n") + (opts.ignoreClaude ? ".claude/\n" : ""));
   if ((opts.ref ?? "tracked") === "tracked") {
     mkdirSync(join(main, "ref"));
     writeFileSync(join(main, "ref", "THESIS.md"), "x\n");
@@ -110,7 +112,7 @@ const OPEN: Issue = { number: 7, title: "Workspace: start the widget from an iss
 const noBoard: FromIssueDeps["board"] = async () => ({ state: "no board", reason: "no project board is linked to acme/widget" });
 const noCheck: FromIssueDeps["linkCheck"] = async () => ({ state: "not checked", reason: "test", missing: [], differs: [] });
 
-async function setup(o: { ref?: "tracked" | "linked" | "none"; ignoreAnvi?: boolean; issues?: Issue[]; cap?: number; claude?: ClaudeBinary | null; modeCap?: AgentMode } = {}) {
+async function setup(o: { ref?: "tracked" | "linked" | "none"; ignoreAnvi?: boolean; ignoreClaude?: boolean; issues?: Issue[]; cap?: number; claude?: ClaudeBinary | null; modeCap?: AgentMode } = {}) {
   const r = await repo(o);
   const { run, calls } = runner(o.issues ?? [OPEN, { number: 8, title: "Old thing", body: "", state: "CLOSED" }]);
   const { h, started } = host({ cap: o.cap, claude: o.claude, modeCap: o.modeCap });
@@ -209,6 +211,11 @@ describe("start an agent from an issue", () => {
     // .anvi was not ignored by the repo: it is excluded so git does not list it as a new file.
     expect(readFileSync(join(s.main, ".git", "info", "exclude"), "utf8").split("\n")).toContain("/.anvi");
     expect(await sh(wt, "status", "--porcelain")).toBe("");
+    // The main checkout does not list the worktree (#353): excluded in info/exclude, .gitignore untouched.
+    expect(await sh(s.main, "status", "--porcelain")).toBe("");
+    expect(readFileSync(join(s.main, ".git", "info", "exclude"), "utf8").split("\n")).toContain("/.claude/worktrees/");
+    expect(readFileSync(join(s.main, ".gitignore"), "utf8")).toBe("node_modules/\n");
+    expect(out.ignored).toContain("added /.claude/worktrees/");
     // The agent runs in the worktree with the issue and the workflow.
     expect(s.started).toHaveLength(1);
     expect(s.started[0]!.options.cwd).toBe(wt);
@@ -232,6 +239,22 @@ describe("start an agent from an issue", () => {
     expect(exclude).not.toContain("/.anvi");
     expect(exclude).toContain("/ref");
     s.h.stopAll("test over");
+  });
+
+  test("a repo that already ignores .claude/ gets no worktrees exclude line, and a second worktree adds no second line (#353)", async () => {
+    const s = await setup({ ignoreClaude: true });
+    const out = await s.fi.start({ project: "widget", issue: 7 });
+    expect(out.ignored).toBe("git already ignores .claude/worktrees/issue-7");
+    expect(readFileSync(join(s.main, ".git", "info", "exclude"), "utf8")).not.toContain(".claude");
+    s.h.stopAll("test over");
+    const t = await setup({ issues: [OPEN, { ...OPEN, number: 8, title: "Second" }] });
+    await t.fi.start({ project: "widget", issue: 7 });
+    const second = await t.fi.start({ project: "widget", issue: 8 });
+    expect(second.ignored).toBe("git already ignores .claude/worktrees/issue-8");
+    const lines = readFileSync(join(t.main, ".git", "info", "exclude"), "utf8").split("\n").filter((l) => l === "/.claude/worktrees/");
+    expect(lines).toHaveLength(1);
+    expect(await sh(t.main, "status", "--porcelain")).toBe("");
+    t.h.stopAll("test over");
   });
 
   test("a project with no ref links nothing for it and says so", async () => {
