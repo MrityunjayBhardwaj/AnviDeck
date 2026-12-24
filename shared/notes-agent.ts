@@ -14,10 +14,17 @@ export type NotesWhere =
  * the agent is told exactly what the owner read.
  */
 export function whereParagraph(w: NotesWhere): string {
-  if (w.at === "project") return `You work in the project's own folder, ${w.cwd}: ${w.reason}.`;
+  if (w.at === "project") {
+    return [
+      `You work in the project's own folder, ${w.cwd}: ${w.reason}.`,
+      // #197: the owner's own folder, on whatever branch they have there.
+      "It is the owner's folder, on whatever branch they have checked out. Leave your changes uncommitted for the owner to review: do not commit, push, merge, or make or switch a branch, and change only the catalogue entries this task names.",
+    ].join("\n");
+  }
+  // #197: where its changes go, and that nothing is committed, pushed, merged or branched.
   const lines = [
-    `You work in a worktree of your own, ${w.cwd}, detached at ${w.base.slice(0, 12)} (the main checkout's last commit), not in the main checkout ${w.project}.`,
-    `Its .anvi is a link to the project's catalogues (${w.catalogues}), so the edits you make there are the real ones. Do not commit, and do not change files outside .anvi.`,
+    `You work in a worktree of your own, ${w.cwd}, detached at ${w.base.slice(0, 12)} (the main checkout's last commit), not in the main checkout ${w.project}. It is on no branch.`,
+    `Its .anvi is a link to the project's catalogues (${w.catalogues}), so the edits you make there are the real ones and stay when this worktree is removed. Leave them uncommitted for the owner to review: do not commit, push, merge, or make or switch a branch (a commit here would be on no branch), and do not change files outside .anvi.`,
   ];
   if (w.uncommitted.length) {
     const shown = w.uncommitted.slice(0, 5).join(", ") + (w.uncommitted.length > 5 ? `, and ${w.uncommitted.length - 5} more` : "");

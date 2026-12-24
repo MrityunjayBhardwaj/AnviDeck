@@ -112,6 +112,10 @@ describe("a Notes agent's own folder (#184)", () => {
     expect(s.started[0]!.options.cwd).toBe(w.cwd);
     expect(r.agent.prompt).toBe(promptFor(w));
     expect(r.agent.prompt).toContain("not in the main checkout");
+    // #197: where it works, on no branch, and what happens to its changes.
+    expect(r.agent.prompt).toContain(`detached at ${head.slice(0, 12)}`);
+    expect(r.agent.prompt).toContain("It is on no branch.");
+    expect(r.agent.prompt).toContain("Leave them uncommitted for the owner to review: do not commit, push, merge, or make or switch a branch");
     // Detached at the commit the panel showed: no branch is made.
     expect(await sh(w.cwd, "rev-parse", "HEAD")).toBe(head);
     expect(await sh(w.cwd, "symbolic-ref", "-q", "HEAD").catch(() => "detached")).toBe("detached");
@@ -226,6 +230,9 @@ describe("a Notes agent's own folder (#184)", () => {
     const r = await s.notes.start({ cwd: p.main, kind: "recheck", where: w, prompt: promptFor(w) });
     expect(r.agent.cwd).toBe(p.main);
     expect(r.agent.prompt).toContain("You work in the project's own folder");
+    // #197: the owner's folder gets the same rule, and says it is on the owner's branch.
+    expect(r.agent.prompt).toContain("on whatever branch they have checked out");
+    expect(r.agent.prompt).toContain("do not commit, push, merge, or make or switch a branch");
     expect(r.ignored).toBe("no worktree is made");
     s.h.stopAll("test over");
   });
@@ -273,5 +280,20 @@ describe("a Notes agent's own folder (#184)", () => {
     const bad = await app.request(`/api/agents/notes/plan?cwd=${encodeURIComponent(p.main)}&kind=delete`, { headers: { host: "localhost" } });
     expect(bad.status).toBe(400);
     s.h.stopAll("test over");
+  });
+});
+
+describe("the Re-check prompt as the panel builds it (#197)", () => {
+  test("recheckPrompt plus the where paragraph names the commit, no branch, and no commit, push or merge", async () => {
+    const { recheckPrompt } = await import("../ui/components/notes-model");
+    const batch = { subsystem: "app", entries: [{ id: "V1", catalogue: "vyapti", drifted: ["app.ts"], state: "drifted", status: "drifted" }] } as unknown as Parameters<typeof recheckPrompt>[1];
+    const task = recheckPrompt("widget", batch, { command: "currency-report.js --json", ranAt: "2026-12-24" });
+    const w: NotesWhere = { at: "worktree", cwd: "/p/.claude/worktrees/notes-recheck-20261224-120000", project: "/p", base: "0123456789abcdef", catalogues: "/store/.anvi", uncommitted: [] };
+    const full = `${task}\n\n${whereParagraph(w)}`;
+    expect(full).toContain("Re-check 1 out-of-date catalogue entry of widget");
+    expect(full).toContain("detached at 0123456789ab");
+    expect(full).toContain("on no branch");
+    expect(full).toMatch(/do not commit, push, merge, or make or switch a branch/);
+    expect(full).not.toMatch(/#\d+/);
   });
 });
