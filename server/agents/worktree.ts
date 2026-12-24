@@ -1,7 +1,7 @@
 import { outputNeverEnded, readProcess } from "../child-output";
-import { appendFileSync, existsSync, lstatSync, readFileSync, readlinkSync, symlinkSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, statSync, symlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { existingDirs } from "../../shared/anvi-paths";
 
 /**
@@ -90,8 +90,14 @@ export interface UpstreamCompare {
   /** Commits on origin's branch that the local one lacks, and the other way round. */
   behind: number;
   ahead: number;
-  /** When this checkout last updated origin's branch (its reflog), if git recorded it. */
-  fetchedAt?: string;
+  /**
+   * How fresh origin's branch is (#233). `fetch`: the newest FETCH_HEAD of this repository (any
+   * of its worktrees) that names origin's base at the commit origin/<base> holds, so at `at` a
+   * fetch from origin saw it there (a fetch that finds nothing new still writes FETCH_HEAD).
+   * `reflog`: no such FETCH_HEAD; `at` is when origin/<base> last changed in this checkout and
+   * `how` what changed it (a push moves it too). `none`: git recorded neither.
+   */
+  freshness: { source: "fetch" | "reflog" | "none"; at?: string; how?: string };
   /** The ref the worktree starts from (`main` or `origin/main`), or null when refused. */
   startFrom: string | null;
   startSha?: string;
@@ -109,25 +115,24 @@ export async function compareWithOrigin(run: Run, main: string, base: string): P
   const localSha = await sha(`refs/heads/${base}`);
   const originSha = await sha(`refs/remotes/origin/${base}`);
   const o = `origin/${base}`;
-  let fetchedAt: string | undefined;
-  if (originSha) {
-    const r = await run("git", ["-C", main, "reflog", "show", "-n1", "--date=iso-strict", "--format=%gd", `refs/remotes/origin/${base}`]);
-    fetchedAt = r.code === 0 ? /@\{(.+)\}/.exec(r.stdout.trim())?.[1] : undefined;
-  }
-  const asOf = `as of the last fetch${fetchedAt ? ` (${fetchedAt})` : ""}`;
+  const freshness: UpstreamCompare["freshness"] = originSha ? await originFreshness(run, main, base, originSha) : { source: "none" };
+  const asOf =
+    freshness.source === "fetch" ? `as of the last fetch (${freshness.at})`
+    : freshness.source === "reflog" ? `as of ${o}'s last update in this checkout (${freshness.at}${freshness.how ? `, ${freshness.how}` : ""})`
+    : `as of ${o}'s last update in this checkout (git did not record when)`;
   const at = (s: string) => s.slice(0, 12);
   if (!localSha && !originSha) {
-    return { state: "unknown", base, behind: 0, ahead: 0, startFrom: null, summary: `${main} has neither a local ${base} nor a fetched ${o} to start from` };
+    return { state: "unknown", base, behind: 0, ahead: 0, freshness, startFrom: null, summary: `${main} has neither a local ${base} nor a fetched ${o} to start from` };
   }
   if (!originSha) {
     return {
-      state: "unknown", base, localSha, behind: 0, ahead: 0, startFrom: base, startSha: localSha,
+      state: "unknown", base, localSha, behind: 0, ahead: 0, freshness, startFrom: base, startSha: localSha,
       summary: `no ${o} has been fetched in this checkout, so whether ${base} is behind it could not be checked; the worktree starts from the local ${base} at ${at(localSha!)}`,
     };
   }
   if (!localSha) {
     return {
-      state: "no-local", base, originSha, behind: 0, ahead: 0, fetchedAt, startFrom: o, startSha: originSha,
+      state: "no-local", base, originSha, behind: 0, ahead: 0, freshness, startFrom: o, startSha: originSha,
       summary: `there is no local ${base}; the worktree starts from ${o} at ${at(originSha)}, ${asOf}`,
     };
   }
@@ -135,13 +140,13 @@ export async function compareWithOrigin(run: Run, main: string, base: string): P
   const m = r.code === 0 ? /^(\d+)\s+(\d+)\s*$/.exec(r.stdout.trim()) : null;
   if (!m) {
     return {
-      state: "unknown", base, localSha, originSha, behind: 0, ahead: 0, fetchedAt, startFrom: base, startSha: localSha,
+      state: "unknown", base, localSha, originSha, behind: 0, ahead: 0, freshness, startFrom: base, startSha: localSha,
       summary: `git could not compare ${base} with ${o} (${(r.stderr || r.stdout).trim().slice(0, 200) || `exit ${r.code}`}); the worktree starts from the local ${base} at ${at(localSha)}`,
     };
   }
   const ahead = Number(m[1]);
   const behind = Number(m[2]);
-  const common = { base, localSha, originSha, behind, ahead, fetchedAt };
+  const common = { base, localSha, originSha, behind, ahead, freshness };
   if (!ahead && !behind) {
     return { ...common, state: "same", startFrom: base, startSha: localSha, summary: `${base} is at ${o}, ${asOf}; the worktree starts from ${base} at ${at(localSha)}` };
   }
@@ -163,6 +168,63 @@ export async function compareWithOrigin(run: Run, main: string, base: string): P
   };
 }
 
+/**
+ * A fetch URL as FETCH_HEAD records it: no user or password (git anonymizes `https://u:p@host/…`
+ * and scp-style `git@host:path` alike, so an SSH origin is recorded as `host:path`), and no
+ * trailing "/" or ".git".
+ */
+const fetchUrl = (u: string) =>
+  u.trim()
+    .replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/@]*@/i, "$1")
+    .replace(/^[^/:@]+@(?=[^/:]+:)/, "")
+    .replace(/\/+$/, "")
+    .replace(/\.git$/, "");
+
+/**
+ * When origin's base was last seen where origin/<base> points (#233). FETCH_HEAD is written by
+ * every fetch, including one that finds nothing new, and lives per worktree, so each worktree's is
+ * read. Only a line naming `branch '<base>' of <origin's URL>` at the commit origin/<base> holds
+ * counts: a fetch of another remote or another branch, or one that a later push moved origin/<base>
+ * past, says nothing about it. Without one, origin/<base>'s own reflog says when it last changed,
+ * and by what (a push is named as a push, never as a fetch).
+ */
+async function originFreshness(run: Run, main: string, base: string, originSha: string): Promise<UpstreamCompare["freshness"]> {
+  const [dir, url] = await Promise.all([
+    run("git", ["-C", main, "rev-parse", "--git-common-dir"]),
+    run("git", ["-C", main, "remote", "get-url", "origin"]),
+  ]);
+  if (dir.code === 0 && url.code === 0) {
+    const common = isAbsolute(dir.stdout.trim()) ? dir.stdout.trim() : join(main, dir.stdout.trim());
+    const want = fetchUrl(url.stdout);
+    const files = [join(common, "FETCH_HEAD")];
+    try {
+      for (const w of readdirSync(join(common, "worktrees"))) files.push(join(common, "worktrees", w, "FETCH_HEAD"));
+    } catch {
+      // No linked worktrees.
+    }
+    let newest = 0;
+    for (const f of files) {
+      try {
+        const seen = readFileSync(f, "utf8").split("\n").some((l) => {
+          const [sha, , what] = l.split("\t");
+          const m = /^branch '(.+)' of (.+)$/.exec(what ?? "");
+          return sha === originSha && m?.[1] === base && fetchUrl(m[2]!) === want;
+        });
+        if (seen) newest = Math.max(newest, statSync(f).mtimeMs);
+      } catch {
+        // Not there, or not readable: it says nothing.
+      }
+    }
+    if (newest) return { source: "fetch", at: new Date(newest).toISOString() };
+  }
+  const r = await run("git", ["-C", main, "reflog", "show", "-n1", "--date=iso-strict", "--format=%gd%x00%gs", `refs/remotes/origin/${base}`]);
+  const [gd, gs] = r.code === 0 ? r.stdout.trim().split("\0") : [];
+  const at = /@\{(.+)\}/.exec(gd ?? "")?.[1];
+  if (!at) return { source: "none" };
+  const how = !gs ? undefined : /^update by push/.test(gs) ? "by a push" : /^(fetch|pull)\b/.test(gs) ? "by a fetch" : `by "${gs.slice(0, 80)}"`;
+  return { source: "reflog", at, how };
+}
+
 /** Does a local branch or a remote-tracking branch of this name exist? Names which. */
 export async function branchExists(run: Run, main: string, branch: string): Promise<string | null> {
   for (const ref of [`refs/heads/${branch}`, `refs/remotes/origin/${branch}`]) {
@@ -174,8 +236,8 @@ export async function branchExists(run: Run, main: string, branch: string): Prom
 
 /**
  * Uncommitted changes that matter for this start: changes to tracked files in the main checkout
- * while it is on the base branch. The worktree starts from the base branch's last commit, so that
- * work would be missing from it. Untracked files, and changes on another branch, do not reach the
+ * while it is on the base branch. The worktree starts from a commit (the base's, or origin's when
+ * the local base is only behind, #234), so that work would be missing from it either way. Untracked files, and changes on another branch, do not reach the
  * base and are not counted. Returns the changed paths (empty = nothing that matters).
  */
 export async function dirtyOnBase(run: Run, main: string, base: string): Promise<{ onBase: boolean; current: string; changed: string[] }> {

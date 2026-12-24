@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
@@ -117,7 +117,9 @@ describe("start from an issue against origin's main as last fetched (#136)", () 
     expect(plan.upstream.state).toBe("behind");
     expect(plan.upstream.behind).toBe(3);
     expect(plan.upstream.ahead).toBe(0);
-    expect(plan.upstream.summary).toContain("3 commits behind origin/main as of the last fetch (");
+    // The fixture fetches from a path, not origin's URL: dated from origin/main's reflog, named as a fetch (#233).
+    expect(plan.upstream.summary).toContain("3 commits behind origin/main as of origin/main's last update in this checkout (");
+    expect(plan.upstream.summary).toContain(", by a fetch)");
     expect(plan.startFrom).toBe("origin/main");
     expect(plan.baseSha).toBe(originSha);
     expect(plan.base).toBe("main");
@@ -140,7 +142,7 @@ describe("start from an issue against origin's main as last fetched (#136)", () 
     expect(plan.upstream.state).toBe("same");
     expect(plan.startFrom).toBe("main");
     expect(plan.baseSha).toBe(await sh(w.main, "rev-parse", "main"));
-    expect(plan.upstream.summary).toContain("main is at origin/main, as of the last fetch");
+    expect(plan.upstream.summary).toContain("main is at origin/main, as of origin/main's last update in this checkout");
   });
 
   test("local main ahead (unpushed commits): starts from main, and says the PR carries them", async () => {
@@ -193,5 +195,120 @@ describe("start from an issue against origin's main as last fetched (#136)", () 
     const e = await refusal(fi.plan({ project: "widget", issue: 7 }));
     expect(e.detail?.refusal).toBe("no-repo");
     expect(e.message).toContain("neither a local main nor a fetched origin/main");
+  });
+});
+
+/**
+ * #233: "as of the last fetch (T)" must date a fetch. Here origin's URL is the bare repo itself,
+ * so `git fetch origin` and `git push origin` are real.
+ */
+describe("when origin/main was last seen (#233)", () => {
+  async function real() {
+    const root = scratch("fresh-");
+    const upstream = join(root, "upstream.git");
+    const main = join(root, "widget");
+    await spawnRun("git", ["init", "-q", "--bare", "-b", "main", upstream]);
+    mkdirSync(main);
+    await sh(main, "init", "-q", "-b", "main");
+    for (const [k, v] of [["user.email", "t@example.com"], ["user.name", "t"]]) await sh(main, "config", k!, v!);
+    await sh(main, "remote", "add", "origin", upstream);
+    await commit(main, "README.md");
+    await sh(main, "push", "-q", "origin", "main");
+    return { root, upstream, main };
+  }
+  const FAR = new Date("2030-01-02T03:04:05Z");
+
+  test("a push alone is named as a push, never as a fetch", async () => {
+    const r = await real();
+    const c = await compareWithOrigin(spawnRun, r.main, "main");
+    expect(c.freshness.source).toBe("reflog");
+    expect(c.freshness.how).toBe("by a push");
+    expect(c.summary).toContain("as of origin/main's last update in this checkout (");
+    expect(c.summary).toContain(", by a push)");
+    expect(c.summary).not.toContain("last fetch");
+  });
+
+  test("a fetch that finds nothing new after a push dates the fetch (FETCH_HEAD), not the push", async () => {
+    const r = await real();
+    await sh(r.main, "fetch", "-q", "origin");
+    utimesSync(join(r.main, ".git", "FETCH_HEAD"), FAR, FAR);
+    const c = await compareWithOrigin(spawnRun, r.main, "main");
+    expect(c.freshness).toEqual({ source: "fetch", at: FAR.toISOString() });
+    expect(c.summary).toContain(`main is at origin/main, as of the last fetch (${FAR.toISOString()})`);
+  });
+
+  test("a fetch made in another worktree counts (FETCH_HEAD is per worktree)", async () => {
+    const r = await real();
+    const wt = join(r.root, "wt");
+    await sh(r.main, "worktree", "add", "-q", "--detach", wt);
+    await sh(wt, "fetch", "-q", "origin");
+    expect(existsSync(join(r.main, ".git", "FETCH_HEAD"))).toBe(false);
+    const f = join(r.main, ".git", "worktrees", "wt", "FETCH_HEAD");
+    utimesSync(f, FAR, FAR);
+    const c = await compareWithOrigin(spawnRun, r.main, "main");
+    expect(c.freshness).toEqual({ source: "fetch", at: new Date(statSync(f).mtimeMs).toISOString() });
+  });
+
+  test("a push after the fetch: FETCH_HEAD no longer names where origin/main is, so the push is said", async () => {
+    const r = await real();
+    await sh(r.main, "fetch", "-q", "origin");
+    utimesSync(join(r.main, ".git", "FETCH_HEAD"), FAR, FAR);
+    await commit(r.main, "later.txt");
+    await sh(r.main, "push", "-q", "origin", "main");
+    const c = await compareWithOrigin(spawnRun, r.main, "main");
+    expect(c.freshness.source).toBe("reflog");
+    expect(c.freshness.how).toBe("by a push");
+    expect(c.summary).not.toContain(FAR.toISOString());
+  });
+
+  test("an SSH origin: git records git@host:path as host:path, and that still counts", async () => {
+    const r = await real();
+    await sh(r.main, "remote", "set-url", "origin", "git@github.com:acme/widget.git");
+    const sha = await sh(r.main, "rev-parse", "refs/remotes/origin/main");
+    // The line as a real fetch from an SSH origin writes it (observed on this machine).
+    const f = join(r.main, ".git", "FETCH_HEAD");
+    writeFileSync(f, `${sha}\t\tbranch 'main' of github.com:acme/widget\n${sha}\tnot-for-merge\tbranch 'fix/1' of github.com:acme/widget\n`);
+    utimesSync(f, FAR, FAR);
+    const c = await compareWithOrigin(spawnRun, r.main, "main");
+    expect(c.freshness).toEqual({ source: "fetch", at: FAR.toISOString() });
+    // Another repository at the same host is not origin.
+    writeFileSync(f, `${sha}\t\tbranch 'main' of github.com:acme/other\n`);
+    expect((await compareWithOrigin(spawnRun, r.main, "main")).freshness.source).toBe("reflog");
+  });
+
+  test("a fetch of another remote at the same commit says nothing about origin", async () => {
+    const r = await real();
+    const fork = join(r.root, "fork.git");
+    await spawnRun("git", ["clone", "-q", "--bare", r.upstream, fork]);
+    await sh(r.main, "remote", "add", "fork", fork);
+    await sh(r.main, "fetch", "-q", "fork");
+    const c = await compareWithOrigin(spawnRun, r.main, "main");
+    expect(c.freshness.source).toBe("reflog");
+  });
+});
+
+/** #234: the dirty refusal names the commit the worktree would really start from. */
+describe("uncommitted changes on main, named against the real start (#234)", () => {
+  test("main behind origin/main and dirty: refused, naming origin/main at its commit, not main's last commit", async () => {
+    const w = await world();
+    await w.pushOther("a.txt", "b.txt", "c.txt");
+    await w.fetchOrigin();
+    const originSha = await sh(w.main, "rev-parse", "refs/remotes/origin/main");
+    writeFileSync(join(w.main, "README.md"), "changed\n");
+    const { fi } = fromIssue(w.main);
+    const e = await refusal(fi.plan({ project: "widget", issue: 7 }));
+    expect([e.status, e.detail?.refusal, e.detail?.startFrom]).toEqual([409, "dirty", "origin/main"]);
+    expect(e.message).toContain(`the worktree starts from origin/main at ${originSha.slice(0, 12)}, not the local main, and would not have them`);
+    expect(e.message).not.toContain("main's last commit");
+  });
+
+  test("main at origin/main and dirty: names main's last commit", async () => {
+    const w = await world();
+    await w.fetchOrigin();
+    const sha = await sh(w.main, "rev-parse", "main");
+    writeFileSync(join(w.main, "README.md"), "changed\n");
+    const { fi } = fromIssue(w.main);
+    const e = await refusal(fi.plan({ project: "widget", issue: 7 }));
+    expect(e.message).toContain(`the worktree starts from main's last commit (${sha.slice(0, 12)}) and would not have them`);
   });
 });

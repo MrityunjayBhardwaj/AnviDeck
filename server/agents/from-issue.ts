@@ -254,8 +254,10 @@ export class FromIssue {
     const baseSha = upstream.startSha;
     const dirty = await dirtyOnBase(this.run, main, base);
     if (dirty.changed.length) {
+      // Named from where the worktree really starts (#234): origin/<base> when the local one is only behind.
+      const from = upstream.startFrom === base ? `${base}'s last commit (${baseSha.slice(0, 12)})` : `${upstream.startFrom} at ${baseSha.slice(0, 12)}, not the local ${base},`;
       const shown = dirty.changed.slice(0, 5).join(", ") + (dirty.changed.length > 5 ? `, and ${dirty.changed.length - 5} more` : "");
-      throw refuse(409, "dirty", `${main} is on ${base} with ${dirty.changed.length} uncommitted change${dirty.changed.length === 1 ? "" : "s"} to tracked files (${shown}); the worktree starts from ${base}'s last commit and would not have them. Commit or stash them first`, { changed: dirty.changed });
+      throw refuse(409, "dirty", `${main} is on ${base} with ${dirty.changed.length} uncommitted change${dirty.changed.length === 1 ? "" : "s"} to tracked files (${shown}); the worktree starts from ${from} and would not have them. Commit or stash them first`, { changed: dirty.changed, startFrom: upstream.startFrom });
     }
     return { project, main, repo, issue, branch, worktree, base, baseSha, startFrom: upstream.startFrom, upstream };
   }
