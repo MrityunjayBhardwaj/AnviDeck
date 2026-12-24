@@ -2,6 +2,7 @@ import type { PendingRewind } from "../../shared/checkpoint-types";
 import type { Compaction, ContextReading, PlanUsage, TurnTokens } from "../../shared/agent-usage";
 import type { McpReading } from "../../shared/agent-tasks";
 import type { AdoptedFrom } from "../../shared/agent-adopt";
+import type { NotesStartedAt } from "../../shared/notes-agent";
 import type { AgentMode } from "../../shared/agent-modes";
 import type { GithubAccess } from "../../shared/github-access";
 import type { Effort } from "../../shared/agent-run-options";
@@ -176,6 +177,8 @@ export interface AgentRecord {
   mcp?: McpReading;
   /** A rewind its next resume goes on from (#310); cleared once that resume reaches Claude Code. */
   rewind?: PendingRewind;
+  /** A Notes agent's repositories as they stood when it started (#359), to show what was committed since. */
+  notesStart?: NotesStartedAt;
   createdAt: string;
   updatedAt: string;
   runs: number;

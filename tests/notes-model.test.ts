@@ -164,6 +164,8 @@ describe("Re-check a batch, by subsystem", () => {
     expect(p).toContain("- V2 (vyapti.md): gone: hooks/gone.js");
     expect(p).toContain("node currency-report.js --json /p, run 2026-11-05T10:01:00Z");
     expect(p).toContain("Change only these entries. Do not merge anything.");
+    // #359: the workflow's commit step is named and skipped.
+    expect(p).toContain("The /anvi:currency workflow says to commit the catalogue edits before its final re-run: skip that commit");
     // No entry outside the batch is named.
     expect(recheckPrompt("anvi", { subsystem: "hooks", entries: [c.entries![0]!] }, c)).not.toContain("V2");
   });

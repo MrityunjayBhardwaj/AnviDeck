@@ -24,7 +24,7 @@ import { adoptPanel } from "./AdoptPanel";
 import { adoptedText } from "../../shared/agent-adopt";
 import { type NotifyKind, type NotifyRead } from "../../shared/notifications";
 import type { PushAnswer, PushPlanAnswer } from "../../shared/push-pr-types";
-import { NOTES_WORKTREE, type NotesWorktreePlan, type NotesWorktreeRemoved } from "../../shared/notes-agent";
+import { NOTES_WORKTREE, notesCommitsLines, type NotesCommitsAnswer, type NotesWorktreePlan, type NotesWorktreeRemoved } from "../../shared/notes-agent";
 import { agentRequests, keepCardsOf } from "./PermissionRequests";
 import { keepModeControlsOf, modeControl } from "./ModeControl";
 import { keepModelControlsOf, modelControl } from "./ModelControl";
@@ -127,6 +127,8 @@ const S = {
   focus: null as SavedFocus | null,
   /** Checkpoints per turn (#248) by agent id, with the agent state they were read at. */
   turns: new Map<string, { key: string; load: Load<CheckpointsAnswer> }>(),
+  /** A Notes agent's commits since it started (#359), by agent id, with the state they were read at. */
+  notesCommits: new Map<string, { key: string; load: Load<NotesCommitsAnswer> }>(),
   /** The linked checkpoint already brought into view (agent#n), so a repaint does not scroll again. */
   shownTurn: null as string | null,
   /** An open Undo preview by agent id: the checkpoint, what it would discard, and what came of pressing. */
@@ -907,6 +909,45 @@ function controls(a: HostAgent, out: HTMLElement): HTMLElement {
 }
 
 /**
+ * A Notes agent was told to commit nothing (#197), but only its prompt says so (#359): its card
+ * says what was committed since it started in each repository it could commit into, read from git.
+ * Read again when its run or status changes, and every half minute while it is drawn. The grid
+ * shows only what needs a look; its own page shows every line, the all-clear included.
+ */
+function notesCommitsBlock(a: HostAgent, compact: boolean): HTMLElement | null {
+  if (!a.notesStart) return null;
+  const key = `${a.status}|${a.runs}|${a.running}|${Math.floor(Date.now() / 30000)}`;
+  const had = S.notesCommits.get(a.id);
+  if (!had || had.key !== key) {
+    S.notesCommits.set(a.id, { key, load: had?.load.state === "ok" ? had.load : { state: "loading" } });
+    void getJson<NotesCommitsAnswer>(`/api/agents/${encodeURIComponent(a.id)}/notes-commits`).then(
+      (r) => void S.notesCommits.set(a.id, { key, load: { state: "ok", data: r, readAt: new Date().toISOString() } }),
+      (e: Error) => void S.notesCommits.set(a.id, { key, load: { state: "error", error: e.message } }),
+    ).finally(paint);
+  }
+  const load = S.notesCommits.get(a.id)!.load;
+  const box = el("div", "aw-notes-commits");
+  box.dataset.notesCommits = load.state;
+  if (load.state === "loading") {
+    if (compact) return null;
+    box.append(el("div", "aw-note", "Commits since it started: reading…"));
+    return box;
+  }
+  if (load.state === "error") {
+    box.append(el("div", "aw-note aw-warn", `Could not read what was committed since it started: ${load.error}`));
+    return box;
+  }
+  const lines = (notesCommitsLines(load.data) ?? []).filter((l) => !compact || l.tone !== "ok");
+  if (!lines.length) return null;
+  for (const l of lines) {
+    const d = el("div", l.tone === "err" ? "aw-err" : l.tone === "warn" ? "aw-note aw-warn" : "aw-note", l.text);
+    if (l.state) d.dataset.state = l.state;
+    box.append(d);
+  }
+  return box;
+}
+
+/**
  * Remove a Notes agent's worktree (#354): read what pressing would do, show it, and remove only on
  * the second press, sending the folder shown. Refusals name the changes or commits that stop it.
  */
@@ -1192,6 +1233,8 @@ function hostCard(a: HostAgent, compact: boolean): HTMLElement {
     note.dataset.rewind = String(a.rewind.n);
     card.append(note);
   }
+  const commits = notesCommitsBlock(a, compact);
+  if (commits) card.append(commits);
   card.append(usageBlock(a, out));
   const tasks = tasksBlock(a, out);
   if (tasks) card.append(tasks);

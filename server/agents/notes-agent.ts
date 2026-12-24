@@ -1,10 +1,11 @@
 import { existsSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { existingDirs } from "../../shared/anvi-paths";
-import type { NotesKind, NotesWhere } from "../../shared/notes-agent";
+import type { NotesAutoCommit, NotesKind, NotesStartedAt, NotesWhere } from "../../shared/notes-agent";
 import { NOTES_KINDS, whereParagraph } from "../../shared/notes-agent";
 import { HostError, type AgentHost, type AgentView } from "./host";
 import { real } from "../readers/repo";
+import { autoCommitFor, CATALOGUES_ROLE, reposAtStart } from "./notes-commits";
 import { anviLinkCheck, ignoreWorktree, linkKnowledge, spawnRun, type AnviLinkCheck, type LinkResult, type Run } from "./worktree";
 
 /**
@@ -26,6 +27,9 @@ export interface NotesAgentDeps {
   run?: Run;
   linkCheck?: (run: Run, worktree: string) => Promise<AnviLinkCheck>;
   now?: () => Date;
+  /** Where anvi's checkpoint hook is looked for (#361): the home holding ~/.claude, and the store it commits. */
+  hookHome?: string;
+  hookStore?: string;
 }
 
 export interface NotesStarted {
@@ -48,12 +52,14 @@ export class NotesAgent {
   private run: Run;
   private linkCheck: NonNullable<NotesAgentDeps["linkCheck"]>;
   private now: () => Date;
+  private hook: { home?: string; store?: string };
   private inFlight = new Set<string>();
 
   constructor(private host: AgentHost, deps: NotesAgentDeps = {}) {
     this.run = deps.run ?? spawnRun;
     this.linkCheck = deps.linkCheck ?? anviLinkCheck;
     this.now = deps.now ?? (() => new Date());
+    this.hook = { home: deps.hookHome, store: deps.hookStore };
   }
 
   /** Where an agent for this project folder would work, or why it cannot be given its own folder. Reads only. */
@@ -72,11 +78,11 @@ export class NotesAgent {
 
     const top = await this.run("git", ["-C", cwd, "rev-parse", "--show-toplevel"]);
     if (top.code !== 0) {
-      return { at: "project", cwd, project: cwd, reason: `${cwd} is not a git checkout, so there is no worktree to give the agent; it works in the project's folder, as in a terminal` };
+      return { at: "project", cwd, project: cwd, reason: `${cwd} is not a git checkout, so there is no worktree to give the agent; it works in the project's folder, as in a terminal`, autoCommit: this.autoCommit(cwd) };
     }
     const root = real(top.stdout.trim());
     if (root !== real(cwd)) {
-      return { at: "project", cwd, project: cwd, reason: `${cwd} is inside the repository at ${root}, not its top, and anvi finds its catalogues by the folder's name; the agent works in the project's folder, as in a terminal` };
+      return { at: "project", cwd, project: cwd, reason: `${cwd} is inside the repository at ${root}, not its top, and anvi finds its catalogues by the folder's name; the agent works in the project's folder, as in a terminal`, autoCommit: this.autoCommit(cwd) };
     }
     // The link has to reach the project's own catalogues, or the agent's edits land in a copy.
     const tracked = (await this.run("git", ["-C", root, "ls-files", "--error-unmatch", "--", ".anvi"])).code === 0;
@@ -90,7 +96,21 @@ export class NotesAgent {
     const dirty = await this.run("git", ["-C", root, "status", "--porcelain", "--untracked-files=no"]);
     const changed = dirty.code === 0 ? dirty.stdout.split("\n").filter(Boolean).map((l) => l.slice(3)) : [];
     const worktree = join(root, ".claude", "worktrees", `notes-${kind}-${stamp(this.now())}`);
-    return { at: "worktree", cwd: worktree, project: root, base: head.stdout.trim(), catalogues: real(anvi), uncommitted: changed };
+    return { at: "worktree", cwd: worktree, project: root, base: head.stdout.trim(), catalogues: real(anvi), uncommitted: changed, autoCommit: autoCommitFor(real(anvi), root, this.hook) };
+  }
+
+  /** Whether anvi's checkpoint hook would commit the catalogues of an agent working in this folder (#361). */
+  private autoCommit(folder: string): NotesAutoCommit {
+    return autoCommitFor(existingDirs(folder, ".anvi")[0] ?? null, folder, this.hook);
+  }
+
+  /** Where the repositories it could commit into stand before it starts (#359); refused if git cannot say. */
+  private async reposAtStart(folders: { role: string; dir: string }[]): Promise<NotesStartedAt> {
+    try {
+      return await reposAtStart(this.run, folders, this.now());
+    } catch (e) {
+      throw refuse(409, "repos-unread", `${(e as Error).message}; not started`);
+    }
   }
 
   /**
@@ -114,7 +134,9 @@ export class NotesAgent {
     if (now.at === "project") {
       if (shown.at !== "project" || shown.cwd !== now.cwd) throw refuse(409, "plan-changed", `the panel showed ${shown.cwd ?? "no folder"}, but the agent would now work in ${now.cwd} (${now.reason}); read it again`);
       tells(now);
-      return { agent: this.host.start({ cwd: now.cwd, ...agentReq }), where: now, links: [], ignored: "no worktree is made", anviCheck: { state: "not checked", reason: "the agent works in the project's own folder", missing: [], differs: [] } };
+      const anvi = existingDirs(now.cwd, ".anvi")[0];
+      const notesStart = await this.reposAtStart([{ role: "its folder", dir: now.cwd }, ...(anvi ? [{ role: CATALOGUES_ROLE, dir: anvi }] : [])]);
+      return { agent: this.host.start({ cwd: now.cwd, ...agentReq }, { notesStart }), where: now, links: [], ignored: "no worktree is made", anviCheck: { state: "not checked", reason: "the agent works in the project's own folder", missing: [], differs: [] } };
     }
     // The folder's name carries the time it was planned: the one shown is used, if it is still free.
     const want = typeof shown.cwd === "string" ? shown.cwd : "";
@@ -139,7 +161,12 @@ export class NotesAgent {
         if (!a || a.state !== "linked" || !a.resolves || a.resolvesTo !== now.catalogues) {
           throw refuse(409, "not-linked", `${want}/.anvi does not reach ${now.catalogues} (${a?.note ?? "no link was made"}), so the agent's catalogue edits would not reach the project's; not started`);
         }
-        agent = this.host.start({ cwd: want, ...agentReq });
+        const notesStart = await this.reposAtStart([
+          { role: "its folder", dir: want },
+          { role: "the main checkout", dir: now.project },
+          { role: CATALOGUES_ROLE, dir: now.catalogues },
+        ]);
+        agent = this.host.start({ cwd: want, ...agentReq }, { notesStart });
       } catch (e) {
         // Nothing has worked in it yet: take the worktree away again.
         await this.run("git", ["-C", now.project, "worktree", "remove", "--force", want]);

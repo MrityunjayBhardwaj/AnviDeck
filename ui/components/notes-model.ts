@@ -180,6 +180,8 @@ export function recheckPrompt(project: string, b: Batch, c: Pick<CurrencyAnswer,
     "- re-point its REF, if the code moved;",
     "- flag it for the owner's review, if the claim may no longer hold.",
     "Change only these entries. Do not merge anything.",
+    // #359: the workflow's own commit step is the one place it says to commit.
+    "The /anvi:currency workflow says to commit the catalogue edits before its final re-run: skip that commit, and run the final report on the uncommitted edits.",
     "",
     "When done, say how many you confirmed, re-pointed and flagged, naming each entry.",
   ].join("\n");

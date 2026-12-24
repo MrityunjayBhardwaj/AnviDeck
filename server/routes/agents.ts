@@ -11,6 +11,7 @@ import { NotesAgent } from "../agents/notes-agent";
 import { PushPr } from "../agents/push-pr";
 import { AgentTurns } from "../agents/turns";
 import { NotesWorktrees } from "../agents/notes-worktree";
+import { NotesCommits } from "../agents/notes-commits";
 import { CheckpointStore } from "../agents/checkpoints";
 import { AgentRegistry } from "../agents/registry";
 import { modesOffered } from "../../shared/agent-modes";
@@ -45,6 +46,7 @@ export function agentRoutes(
   turns: AgentTurns = new AgentTurns(host),
   notesAgent: NotesAgent = new NotesAgent(host),
   notesWorktrees: NotesWorktrees = new NotesWorktrees(host, (a) => turns.busy(a)),
+  notesCommits: NotesCommits = new NotesCommits(host),
 ): Hono {
   const r = new Hono();
   r.use("/*", sameOriginWrites);
@@ -173,6 +175,8 @@ export function agentRoutes(
   // A finished Notes agent's worktree (#354): the GET says what Remove would do, or why not; the
   // POST removes it with `git worktree remove` (never --force), only the folder the card showed.
   r.get("/:id/notes-worktree", async (c) => c.json(await notesWorktrees.plan(c.req.param("id"))));
+  // What was committed, in the repositories a Notes agent could commit into, since it started (#359). Reads only.
+  r.get("/:id/notes-commits", async (c) => c.json(await notesCommits.since(c.req.param("id"))));
   r.post("/:id/notes-worktree/remove", async (c) => c.json(await notesWorktrees.remove(c.req.param("id"), await body(c))));
   // Carry on a terminal session as an agent (#311): the GET says what Resume here and Fork here
   // would do, or why each is refused, without starting anything; the POST does one of them.

@@ -20,6 +20,7 @@ import { readLiveSessionsReport } from "../readers/sessions";
 import type { LiveSession } from "../../shared/types";
 import type { SessionShared } from "../../shared/agent-session-shared";
 import type { AdoptPlan } from "../../shared/agent-adopt";
+import type { NotesStartedAt } from "../../shared/notes-agent";
 import { checkAnswers, parsePermissionAnswer, PLAN_TOOL, QUESTION_TOOL, readQuestions, type PendingPermission } from "../../shared/permission-requests";
 import { elsewhereText, type RunsElsewhere } from "../../shared/agent-elsewhere";
 import { checkMode, checkModeChange, DEFAULT_MODE, FULL_ACCESS_CONFIRM, fullAccessGithubChanged, isAgentMode, MODE_CAP_ENV, modeCapFrom, modeInfo, rank, type AgentMode, type ModeCap } from "../../shared/agent-modes";
@@ -998,7 +999,11 @@ export class AgentHost {
   }
 
   /** Start an agent in `cwd` with `prompt`. Refused, not queued, when the cap is reached. */
-  start(req: { cwd: unknown; prompt: unknown; issue?: unknown; mode?: unknown; confirm?: unknown; githubAccess?: unknown; model?: unknown; effort?: unknown; extraDirs?: unknown; images?: unknown }): AgentView {
+  /**
+   * `kept` is what AnviDeck's own code records on the agent, never a request body: a Notes agent's
+   * repositories at its start (#359).
+   */
+  start(req: { cwd: unknown; prompt: unknown; issue?: unknown; mode?: unknown; confirm?: unknown; githubAccess?: unknown; model?: unknown; effort?: unknown; extraDirs?: unknown; images?: unknown }, kept: { notesStart?: NotesStartedAt } = {}): AgentView {
     const cwd = typeof req.cwd === "string" ? req.cwd.trim() : "";
     const prompt = typeof req.prompt === "string" ? req.prompt.trim() : "";
     if (!cwd || !isAbsolute(cwd)) throw new HostError(400, "folder must be an absolute path");
@@ -1032,6 +1037,7 @@ export class AgentHost {
       ...(run.model ? { requestedModel: run.model } : {}),
       ...(run.effort ? { effort: run.effort } : {}),
       ...(run.extraDirs ? { extraDirs: run.extraDirs } : {}),
+      ...(kept.notesStart ? { notesStart: kept.notesStart } : {}),
       status: "starting",
       createdAt: now,
       updatedAt: now,
