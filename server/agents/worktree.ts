@@ -1,7 +1,7 @@
 import { outputNeverEnded, readProcess } from "../child-output";
 import { appendFileSync, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, statSync, symlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
 import { existingDirs } from "../../shared/anvi-paths";
 
 /**
@@ -190,11 +190,11 @@ const fetchUrl = (u: string) =>
  */
 async function originFreshness(run: Run, main: string, base: string, originSha: string): Promise<UpstreamCompare["freshness"]> {
   const [dir, url] = await Promise.all([
-    run("git", ["-C", main, "rev-parse", "--git-common-dir"]),
+    run("git", ["-C", main, "rev-parse", "--path-format=absolute", "--git-common-dir"]),
     run("git", ["-C", main, "remote", "get-url", "origin"]),
   ]);
   if (dir.code === 0 && url.code === 0) {
-    const common = isAbsolute(dir.stdout.trim()) ? dir.stdout.trim() : join(main, dir.stdout.trim());
+    const common = dir.stdout.trim();
     const want = fetchUrl(url.stdout);
     const files = [join(common, "FETCH_HEAD")];
     try {
