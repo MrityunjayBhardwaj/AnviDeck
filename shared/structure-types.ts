@@ -58,6 +58,30 @@ export interface StructureEdge {
   typeOnly: boolean;
 }
 
+/** The guard's six rules, in its own order (anvi hooks/structure-rules.js RULES). */
+export const RULE_NAMES = ["divergence", "cycle", "owner", "entrance", "door", "reads"] as const;
+export type RuleName = (typeof RULE_NAMES)[number];
+
+/**
+ * How one finding stands under the ratchet (structure-rules.js ratchet): held by the baseline;
+ * new (refused) on a ruled row; proposed (reported only) on a row not ruled yet; not judged when
+ * the baseline predates the rule.
+ */
+export type FindingStanding = "held" | "new" | "proposed" | "not-judged";
+
+export interface StructureFinding {
+  key: string;
+  /** "<from component> -> <to component>" (or the owner) as the guard pairs it */
+  pair: string | null;
+  detail: string | null;
+  /** owner, door and reads findings: the component that owns the row */
+  owner: string | null;
+  /** entrance findings: the component whose entrance was passed */
+  component: string | null;
+  ruled: boolean | null;
+  standing: FindingStanding;
+}
+
 export interface StructureRuleLedger {
   examined: number;
   total: number;
@@ -65,6 +89,12 @@ export interface StructureRuleLedger {
   new: { key: string; detail: string; pair: string | null }[];
   /** baseline keys that no longer occur */
   fixed: string[];
+  /** every finding, held or not (#372) */
+  found: StructureFinding[];
+  /** findings on rows not ruled yet: reported, never refused */
+  proposed: number;
+  /** why the guard could not look; null when it measured the rule */
+  notMeasured: string | null;
 }
 
 export interface StructureComponent {
@@ -72,7 +102,20 @@ export interface StructureComponent {
   dirs: string[];
   files: string[];
   why: string | null;
+  purpose: string | null;
+  /** the files outside code may import it through, and the ruling date if ruled */
+  entrance: { files: string[]; ruled: string | null } | null;
   modules: number;
+}
+
+/** One row of the design's ownership ledger (design.json `resources`). */
+export interface StructureResource {
+  id: string;
+  kind: string | null;
+  owner: string | null;
+  /** the ruling date, when the guard counts the row as ruled; null for a proposal */
+  ruled: string | null;
+  within: string[] | null;
 }
 
 export interface MeasuredAt {
@@ -95,6 +138,8 @@ export interface StructureMeasured {
   status: "measured";
   project: string;
   package: StructurePackageEntry;
+  /** the package's folder relative to its repository's top ("" when they are the same) */
+  packageRel: string;
   refAsked: string | null;
   refChosenBy: string;
   measuredAt: MeasuredAt;
@@ -106,7 +151,12 @@ export interface StructureMeasured {
   modules: { path: string; rel: string; component: string | null }[];
   edges: StructureEdge[];
   cycles: string[];
-  rules: Record<"divergence" | "cycle", StructureRuleLedger>;
+  rules: Record<RuleName, StructureRuleLedger>;
+  resources: StructureResource[];
+  /** files the type checker could not tell about (e.g. a receiver typed any): not judged */
+  couldntTell: string[];
+  /** how long the type checker took over the source for the door and reads rules */
+  symbolsMs: number | null;
   byPair: { pair: string; count: number }[];
   unmapped: string[];
   absences: string[];

@@ -12,13 +12,15 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { settleAfterExit } from "../child-output";
 import { driverArgs, feedDriver } from "./node-drivers";
 import type {
   EdgeClass,
   GuardSource,
+  RuleName,
+  StructureRuleLedger,
   StructureComponent,
   StructureFolder,
   StructureListResponse,
@@ -29,6 +31,7 @@ import type {
   StructureProjectListing,
   StructureProjectResponse,
 } from "../../shared/structure-types";
+import { RULE_NAMES } from "../../shared/structure-types";
 
 const HOME = process.env.HOME ?? homedir();
 
@@ -455,7 +458,7 @@ export async function readStructure(projectName: string, opts: MeasureOptions = 
   let run = inflight.get(key);
   if (!run) {
     const ctl = new AbortController();
-    const job = measure(projectName, entry, sha, chosen, src, guardPath, refAsked, ctl.signal).finally(() => {
+    const job = measure(projectName, entry, sha, chosen, src, guardPath, refAsked, top, ctl.signal).finally(() => {
       if (inflight.get(key)?.job === job) inflight.delete(key);
     });
     run = { job, waiting: 0, ctl };
@@ -504,6 +507,7 @@ async function measure(
   src: GuardSource,
   guardPath: string,
   refAsked: string | null,
+  top: string,
   signal?: AbortSignal,
 ): Promise<StructureProjectResponse> {
   // The guard is handed the resolved commit, so what it measures is exactly what the cache key names.
@@ -535,8 +539,11 @@ async function measure(
     dirs: Array.isArray(c?.dirs) ? c.dirs : [],
     files: Array.isArray(c?.files) ? c.files : [],
     why: typeof c?.why === "string" ? c.why : null,
+    purpose: typeof c?.purpose === "string" ? c.purpose : null,
+    entrance: json.entrances?.[name] ?? null,
     modules: perComponent.get(name) ?? 0,
   }));
+  const rules = normalizeRules(json.rules);
   const byClass: Record<EdgeClass, number> = { internal: 0, allowed: 0, grandfathered: 0, new: 0, unmapped: 0 };
   for (const e of json.edges) byClass[e.class as EdgeClass]++;
   const tally = (r: any) => ({ total: r.total, grandfathered: r.grandfathered, new: r.new.length, fixed: r.fixed.length });
@@ -545,6 +552,7 @@ async function measure(
     status: "measured",
     project,
     package: entry,
+    packageRel: relative(realOr(top), realOr(entry.dir)).split(sep).join("/"),
     refAsked,
     refChosenBy: chosen.why,
     measuredAt: measuredAt!,
@@ -556,17 +564,20 @@ async function measure(
     modules: json.modules,
     edges: json.edges,
     cycles: json.cycles,
-    rules: json.rules,
+    rules,
+    resources: Array.isArray(json.resources) ? json.resources : [],
+    couldntTell: Array.isArray(json.couldntTell) ? json.couldntTell : [],
+    symbolsMs: typeof json.symbolsMs === "number" ? json.symbolsMs : null,
     byPair: json.byPair,
     unmapped: json.unmapped,
     absences: json.absences,
     counts: {
       modules: json.modules.length,
       edges: json.edges.length,
-      examinedBetweenComponents: json.rules.divergence.examined,
+      examinedBetweenComponents: rules.divergence.examined,
       byClass,
-      divergence: tally(json.rules.divergence),
-      cycle: tally(json.rules.cycle),
+      divergence: tally(rules.divergence),
+      cycle: tally(rules.cycle),
       baselineKeys: json.baselineKeys,
       relativeImports: json.relative,
       unresolvedRelative: json.unresolved,
@@ -576,6 +587,36 @@ async function measure(
     source: src,
     timing: { cache: "miss", ms, guardMs: ms, queuedMs },
   };
+  return out;
+}
+
+/**
+ * Every rule the guard names, each with its findings and why it could not look. A guard older
+ * than the driver's `found` list, or one that does not name a rule, reports that rule as not
+ * measured, never as "nothing found" (#372).
+ */
+export function normalizeRules(raw: any): Record<RuleName, StructureRuleLedger> {
+  const out = {} as Record<RuleName, StructureRuleLedger>;
+  for (const rule of RULE_NAMES) {
+    const r = raw && typeof raw === "object" ? raw[rule] : undefined;
+    if (!r || typeof r !== "object") {
+      out[rule] = { examined: 0, total: 0, grandfathered: 0, new: [], fixed: [], found: [], proposed: 0,
+        notMeasured: `the guard gave no answer for the ${rule} rule` };
+      continue;
+    }
+    const found = Array.isArray(r.found) ? r.found : null;
+    out[rule] = {
+      examined: Number(r.examined) || 0,
+      total: Number(r.total) || 0,
+      grandfathered: Number(r.grandfathered) || 0,
+      new: Array.isArray(r.new) ? r.new : [],
+      fixed: Array.isArray(r.fixed) ? r.fixed : [],
+      found: found ?? [],
+      proposed: Number(r.proposed) || 0,
+      notMeasured: typeof r.notMeasured === "string" ? r.notMeasured
+        : found === null ? `the guard did not list the ${rule} rule's findings` : null,
+    };
+  }
   return out;
 }
 

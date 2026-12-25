@@ -86,10 +86,25 @@ if (!at) notMeasured(`${pkgDir} is not inside a git checkout, so there is no com
 if (at.notMeasured) notMeasured(at.notMeasured);
 
 const t0 = Date.now();
-let got;
+let got, symbols = null, symbolsMs = null;
 try {
   const extractor = S.loadExtractor(input.extractor ? { extractor: input.extractor } : {}, at.dir);
   got = S.buildGraph({ pkgDir: at.dir, design, extractor, cachePath: null, proposed: null });
+  // Who calls a door and who reads a tree's fields are measured by the project's type checker,
+  // over every file, while the archived source still exists, as the guard's own run does
+  // (structure-guard.js main: `SY.measure({ pkgDir, design, rels: S.listCorpus(dir, d) })`).
+  // Without it `judge` reports the door and reads rules as not measured (#372).
+  if (!got.notMeasured) {
+    const s0 = Date.now();
+    try {
+      const SY = loadFromCandidates('structure-symbols.js').mod;
+      symbols = SY.measure({ pkgDir: at.dir, design, rels: S.listCorpus(at.dir, design) });
+      delete symbols.program;
+    } catch (e) {
+      symbols = { notMeasured: `the type checker could not be run over the source: ${e && e.message ? String(e.message).split('\n')[0] : String(e)}` };
+    }
+    symbolsMs = Date.now() - s0;
+  }
 } finally { at.cleanup(); }
 const buildMs = Date.now() - t0;
 const measuredAt = { ref: at.ref, sha: at.sha, date: at.date, why: at.why, modulesFrom: at.modulesFrom };
@@ -99,7 +114,7 @@ const graph = got.graph;
 const why = G.notMeasured(graph);
 if (why) notMeasured(why, { measuredAt });
 
-const results = G.judge(graph, design);
+const results = G.judge(graph, design, symbols);
 const ledger = G.ratchet(results, baseline);
 const of = G.componentOf(design, graph.root);
 const allowed = new Set((design.allowed || []).map(([a, b]) => G.edgeKey(a, b)));
@@ -128,6 +143,8 @@ const edges = graph.edges.map(([a, b]) => {
     class: cls, cycle, reexport: graph.reexports.has(key), typeOnly: graph.typeOnly.has(key) };
 });
 
+const baseKeys = rule => new Set((baseline && baseline.rules && baseline.rules[rule]) || []);
+
 const strip = s => String(s).slice(graph.root.length);
 out({
   status: 'measured',
@@ -149,7 +166,31 @@ out({
     grandfathered: ledger[rule].grandfathered,
     new: ledger[rule].fresh.map(f => ({ key: f.key, detail: f.detail, pair: f.pair || null })),
     fixed: ledger[rule].fixed,
+    // Every finding, so a screen can show where each one sits (#372). `standing` follows the
+    // ratchet (structure-rules.js ratchet): held when the baseline holds its key; otherwise new
+    // (refused) on a ruled row, proposed (reported only) on a row not ruled yet; not judged when
+    // the baseline predates the rule. A rule the guard could not look at names why.
+    found: (results[rule].found || []).map(f => ({
+      key: f.key, pair: f.pair || null, detail: f.detail || null,
+      owner: f.owner || null, component: f.component || null,
+      ruled: typeof f.ruled === 'boolean' ? f.ruled : (f.ruled ? true : null),
+      standing: ledger[rule].unbaselined ? 'not-judged'
+        : baseKeys(rule).has(f.key) ? 'held' : f.ruled === false ? 'proposed' : 'new',
+    })),
+    proposed: (ledger[rule].proposed || []).length,
+    notMeasured: ledger[rule].notMeasured || results[rule].notMeasured || ledger[rule].unbaselined || null,
   }])),
+  symbolsMs,
+  couldntTell: (symbols && Array.isArray(symbols.couldntTell)) ? symbols.couldntTell.map(String) : [],
+  // The design's ownership ledger and entrances, with "ruled" decided by the guard's own isRuled:
+  // only a ruled row or entrance refuses; the rest are proposals, reported (#695/#696, #363).
+  resources: Object.entries(design.resources && typeof design.resources === 'object' ? design.resources : {})
+    .filter(([, r]) => r && typeof r === 'object')
+    .map(([id, r]) => ({ id, kind: typeof r.kind === 'string' ? r.kind : null, owner: typeof r.owner === 'string' ? r.owner : null,
+      ruled: G.isRuled(r) ? r.ruled : null, within: Array.isArray(r.within) ? r.within.map(String) : null })),
+  entrances: Object.fromEntries(Object.entries(design.components || {})
+    .filter(([, c]) => c && c.entrance && Array.isArray(c.entrance.files))
+    .map(([n, c]) => [n, { files: c.entrance.files.map(String).sort(), ruled: G.isRuled(c.entrance) ? c.entrance.ruled : null }])),
   byPair: G.byPair(results.divergence.found),
   unmapped: results.divergence.unmapped,
   absences: results.divergence.absences,

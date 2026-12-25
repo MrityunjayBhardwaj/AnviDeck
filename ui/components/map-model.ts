@@ -7,10 +7,15 @@
  */
 import type {
   EdgeClass,
+  FindingStanding,
+  RuleName,
   StructureEdge,
+  StructureFinding,
   StructureMeasured,
   StructureNoDesign,
+  StructureResource,
 } from "../../shared/structure-types";
+import { RULE_NAMES } from "../../shared/structure-types";
 import type { ChangedFile, ReplayResponse, ReplayStep } from "../../shared/replay-types";
 
 // ── Layout ────────────────────────────────────────────────────────────────
@@ -287,6 +292,156 @@ export function blockRules(m: StructureMeasured, block: string) {
 /** A file's imports (out) and importers (in), as the guard's edges give them. */
 export function fileImports(m: StructureMeasured, path: string): { out: StructureEdge[]; inn: StructureEdge[] } {
   return { out: m.edges.filter((e) => e.from === path), inn: m.edges.filter((e) => e.to === path) };
+}
+
+// ── Architecture: every rule's findings, owners and folders (#363) ────────────────
+//
+// Nothing here judges anything: each finding, its standing and each ledger row are the guard's
+// (GET /api/structure/:project, #372). These functions only place them on components and files.
+
+/** What each rule finds, in the words the map shows. */
+export const RULE_WORDS: Record<RuleName, string> = {
+  divergence: "an import the design does not allow",
+  cycle: "an import on a cycle",
+  owner: "a use of a resource another component owns",
+  entrance: "an import past a component's entrance",
+  door: "a call to a door another component owns",
+  reads: "a read of fields another component owns",
+};
+
+/** The file a finding was found in: its key's left side (structure-rules.js keys are "<file> -> <what>"). */
+export function findingFile(f: StructureFinding): string {
+  const i = f.key.indexOf(" -> ");
+  return i < 0 ? f.key : f.key.slice(0, i);
+}
+
+const pairEnds = (pair: string | null): [string | null, string | null] => {
+  const mm = pair ? /^\s*(.+?)\s*->\s*(.+?)\s*$/.exec(pair) : null;
+  return mm ? [mm[1], mm[2]] : [null, null];
+};
+
+export interface PlacedFinding {
+  rule: RuleName;
+  finding: StructureFinding;
+  /** package-relative file it was found in */
+  file: string;
+  /** the component that holds that file (the module's own component, else the pair's left side) */
+  from: string | null;
+  /** the component it reaches: the owner, the entrance's component, or the pair's right side */
+  to: string | null;
+}
+
+/** Every finding of every rule, placed on the file and the two components it joins. */
+export function placedFindings(m: StructureMeasured): PlacedFinding[] {
+  const compOf = new Map(m.modules.map((x) => [x.path, x.component]));
+  const out: PlacedFinding[] = [];
+  for (const rule of RULE_NAMES) {
+    for (const f of m.rules[rule]?.found ?? []) {
+      const file = findingFile(f);
+      const [left, right] = pairEnds(f.pair);
+      out.push({ rule, finding: f, file, from: compOf.get(file) ?? left, to: f.owner ?? f.component ?? right });
+    }
+  }
+  return out;
+}
+
+export type StandingCounts = Record<FindingStanding, number> & { total: number };
+const zeroStanding = (): StandingCounts => ({ held: 0, new: 0, proposed: 0, "not-judged": 0, total: 0 });
+
+export interface RuleTally {
+  rule: RuleName;
+  counts: StandingCounts;
+  /** null when the guard measured the rule; else why it could not look (shown, never read as zero) */
+  notMeasured: string | null;
+  examined: number;
+}
+
+/** Findings by rule and standing, over the findings `keep` lets through (all of them by default). */
+export function tallyByRule(m: StructureMeasured, keep: (p: PlacedFinding) => boolean = () => true): RuleTally[] {
+  const by = new Map<RuleName, StandingCounts>(RULE_NAMES.map((r) => [r, zeroStanding()]));
+  for (const p of placedFindings(m)) {
+    if (!keep(p)) continue;
+    const c = by.get(p.rule)!;
+    c[p.finding.standing]++;
+    c.total++;
+  }
+  return RULE_NAMES.map((rule) => ({
+    rule,
+    counts: by.get(rule)!,
+    // null is the guard's "measured"; only a rule missing from the answer is "no answer".
+    notMeasured: m.rules[rule] ? m.rules[rule].notMeasured : `the guard gave no answer for the ${rule} rule`,
+    examined: m.rules[rule]?.examined ?? 0,
+  }));
+}
+
+export interface RuleArrow {
+  from: string;
+  to: string;
+  byRule: Partial<Record<RuleName, number>>;
+  total: number;
+}
+
+/**
+ * One arrow per component pair for the owner, entrance, door and reads rules, which the import
+ * arrows do not show: a finding found in one component that reaches into another. Divergences
+ * and cycles are import edges and are drawn as such.
+ */
+export function ruleArrows(m: StructureMeasured): RuleArrow[] {
+  const agg = new Map<string, RuleArrow>();
+  for (const p of placedFindings(m)) {
+    if (p.rule === "divergence" || p.rule === "cycle" || !p.from || !p.to || p.from === p.to) continue;
+    const k = `${p.from} -> ${p.to}`;
+    const a = agg.get(k) ?? { from: p.from, to: p.to, byRule: {}, total: 0 };
+    a.byRule[p.rule] = (a.byRule[p.rule] ?? 0) + 1;
+    a.total++;
+    agg.set(k, a);
+  }
+  return [...agg.values()].sort((a, b) => b.total - a.total || a.from.localeCompare(b.from) || a.to.localeCompare(b.to));
+}
+
+/** A rule arrow's counts in words, e.g. "4 owner · 2 door". */
+export function ruleArrowWords(a: RuleArrow): string {
+  return RULE_NAMES.filter((r) => a.byRule[r]).map((r) => `${a.byRule[r]} ${r}`).join(" · ");
+}
+
+export interface Owned {
+  rows: StructureResource[];
+  byKind: { kind: string; count: number }[];
+  ruled: number;
+}
+
+/** The ledger rows a component owns, by kind, and how many of them are ruled. */
+export function ownedBy(m: StructureMeasured, comp: string): Owned {
+  const rows = (m.resources ?? []).filter((r) => r.owner === comp).sort((a, b) => a.id.localeCompare(b.id));
+  const kinds = new Map<string, number>();
+  for (const r of rows) kinds.set(r.kind ?? "no kind", (kinds.get(r.kind ?? "no kind") ?? 0) + 1);
+  return {
+    rows,
+    byKind: [...kinds].map(([kind, count]) => ({ kind, count })).sort((a, b) => b.count - a.count || a.kind.localeCompare(b.kind)),
+    ruled: rows.filter((r) => r.ruled).length,
+  };
+}
+
+/** The folder a package-relative module path is in ("" at the package's top). */
+export function folderOfModule(path: string): string {
+  const i = path.lastIndexOf("/");
+  return i < 0 ? "" : path.slice(0, i);
+}
+
+/** A component's modules grouped by the folder that holds them, folders in path order. */
+export function foldersOf(m: StructureMeasured, comp: string): { path: string; files: string[] }[] {
+  const by = new Map<string, string[]>();
+  for (const x of m.modules) {
+    if (x.component !== comp) continue;
+    const f = folderOfModule(x.path);
+    by.set(f, [...(by.get(f) ?? []), x.path]);
+  }
+  return [...by].map(([path, files]) => ({ path, files: files.sort() })).sort((a, b) => a.path.localeCompare(b.path));
+}
+
+/** The repository-relative path of a package-relative module, for GET /api/code/:project/file. */
+export function repoPathOf(m: StructureMeasured, path: string): string {
+  return m.packageRel ? `${m.packageRel.replace(/\/+$/, "")}/${path}` : path;
 }
 
 // ── Replay → files on the map ─────────────────────────────────────────────

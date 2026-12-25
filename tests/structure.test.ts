@@ -22,7 +22,9 @@ import {
   resetGuardRunStats,
   clearStructureCache,
   GUARD_CONCURRENCY,
+  normalizeRules,
 } from "../server/readers/structure";
+import { RULE_NAMES } from "../shared/structure-types";
 import type { StructureMeasured } from "../shared/structure-types";
 import { typescriptMissing } from "./support/stave-typescript";
 
@@ -119,6 +121,29 @@ describe("structure map controls (stave/packages/editor)", () => {
     // Every edge has exactly one class, and the classes add up to the graph.
     const c = r.counts.byClass;
     expect(c.internal + c.allowed + c.grandfathered + c.new + c.unmapped).toBe(r.counts.edges);
+  }, 180_000);
+
+  measures("origin/main: all six rules' counts equal the guard CLI's, and each lists every finding (#372)", async () => {
+    const entry = readRegistry().packages.find((e) => e.dir === STAVE_PKG)!;
+    const r = await measured("origin/main");
+    mkdirSync(TMP_ROOT, { recursive: true });
+    const cli = spawnSync("node", [GUARD_PATH, "--package", STAVE_PKG, "--design", entry.design, "--baseline", entry.baseline, "--ref", r.measuredAt.sha],
+      { encoding: "utf8", env: { ...process.env, TMPDIR: TMP_ROOT } }).stdout;
+    for (const rule of RULE_NAMES) {
+      const m = cli.match(new RegExp(`^\\s+${rule}\\s*: (\\d+) of (\\d+) examined — (\\d+) grandfathered, (\\d+) NEW, (\\d+) fixed`, "m"));
+      if (!m) throw new Error(`the guard printed no ${rule} line:\n${cli}`);
+      const got = r.rules[rule];
+      console.log(`  ${rule}: guard ${m[1]} of ${m[2]} (${m[3]} held, ${m[4]} new); reader ${got.total} of ${got.examined} (${got.grandfathered} held, ${got.new.length} new), ${got.found.length} listed`);
+      expect([got.total, got.examined, got.grandfathered, got.new.length, got.fixed.length]).toEqual([+m[1], +m[2], +m[3], +m[4], +m[5]]);
+      expect(got.notMeasured).toBeNull();
+      expect(got.found.length).toBe(got.total);
+      expect(got.found.filter((f) => f.standing === "held").length).toBe(got.grandfathered);
+    }
+    // The door and reads rules need the type checker; the guard examines files for them.
+    expect(r.rules.door.examined).toBeGreaterThan(0);
+    expect(r.rules.reads.examined).toBeGreaterThan(0);
+    expect(r.packageRel).toBe("packages/editor");
+    expect(r.resources.length).toBeGreaterThan(0);
   }, 180_000);
 
   measures("PR #2271's head against the 2026-10-14 baseline: 17 grandfathered, 0 NEW, 1 fixed (pitch.ts), as the guard says", async () => {
@@ -270,5 +295,26 @@ describe("the pre-check for the guard's TypeScript (#281)", () => {
     } finally {
       rmSync(empty, { recursive: true, force: true });
     }
+  });
+});
+
+describe("every rule reports whether it was measured (#372)", () => {
+  test("a rule the guard does not name, or whose findings it does not list, is not measured, never zero", () => {
+    const r = normalizeRules({
+      divergence: { examined: 4, total: 1, grandfathered: 1, new: [], fixed: [], found: [{ key: "a -> b", standing: "held" }], proposed: 0, notMeasured: null },
+      cycle: { examined: 6, total: 0, grandfathered: 0, new: [], fixed: [] },
+      door: { examined: 0, total: 0, grandfathered: 0, new: [], fixed: [], found: [], notMeasured: "the type checker was not run over the source" },
+    });
+    expect(r.divergence.notMeasured).toBeNull();
+    expect(r.divergence.found.length).toBe(1);
+    expect(r.cycle.notMeasured).toContain("did not list");
+    expect(r.door.notMeasured).toBe("the type checker was not run over the source");
+    expect(r.owner.notMeasured).toContain("no answer");
+    expect(Object.keys(r)).toEqual([...RULE_NAMES]);
+  });
+  test("must-not-fire: a measured rule with no findings is measured, with an empty list", () => {
+    const r = normalizeRules({ cycle: { examined: 6, total: 0, grandfathered: 0, new: [], fixed: [], found: [], notMeasured: null } });
+    expect(r.cycle.notMeasured).toBeNull();
+    expect(r.cycle.found).toEqual([]);
   });
 });

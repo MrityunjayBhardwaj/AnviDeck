@@ -11,14 +11,30 @@ import {
   moduleForPath,
   modulesNamedInCommand,
   stepTouches,
+  foldersOf,
+  ownedBy,
+  placedFindings,
+  repoPathOf,
+  ruleArrowWords,
+  ruleArrows,
+  tallyByRule,
 } from "../ui/components/map-model";
-import type { StructureMeasured, StructureNoDesign, StructureEdge, EdgeClass } from "../shared/structure-types";
+import type { StructureMeasured, StructureNoDesign, StructureEdge, EdgeClass, StructureFinding, StructureRuleLedger } from "../shared/structure-types";
 import type { ReplayResponse, ReplayStep } from "../shared/replay-types";
 
 const PKG = "/Users/x/projects/stave/packages/editor";
 
 function edge(from: string, to: string, fc: string | null, tc: string | null, cls: EdgeClass): StructureEdge {
   return { from, to, fromComponent: fc, toComponent: tc, pair: fc && tc && fc !== tc ? `${fc} -> ${tc}` : null, class: cls, cycle: null, reexport: false, typeOnly: false };
+}
+
+function finding(key: string, pair: string, standing: StructureFinding["standing"], extra: Partial<StructureFinding> = {}): StructureFinding {
+  return { key, pair, detail: `detail of ${key}`, owner: null, component: null, ruled: null, standing, ...extra };
+}
+function ledger(found: StructureFinding[], examined = 10): StructureRuleLedger {
+  const held = found.filter((f) => f.standing === "held").length;
+  return { examined, total: found.length, grandfathered: held, new: found.filter((f) => f.standing === "new").map((f) => ({ key: f.key, detail: f.detail ?? "", pair: f.pair })),
+    fixed: [], found, proposed: found.filter((f) => f.standing === "proposed").length, notMeasured: null };
 }
 
 function measured(): StructureMeasured {
@@ -48,16 +64,35 @@ function measured(): StructureMeasured {
     measuredAt: { ref: "origin/main", sha: "6ab62e46", date: null, why: "test", modulesFrom: [] },
     designId: "cffdf7d00026",
     baselineDesignId: "cffdf7d00026",
-    components: ["entry", "engine", "codeView", "workspace", "theme"].map((name) => ({ name, dirs: [name], files: [], why: name === "engine" ? "sound" : null, modules: 0 })),
+    packageRel: "packages/editor",
+    components: ["entry", "engine", "codeView", "workspace", "theme"].map((name) => ({ name, dirs: [name], files: [], why: name === "engine" ? "sound" : null, purpose: null,
+      entrance: name === "codeView" ? { files: ["codeView/index.ts"], ruled: null } : null, modules: 0 })),
     allowedPairs: ["entry -> engine", "engine -> codeView", "entry -> workspace", "workspace -> theme"],
     edgeNotes: { "engine -> codeView": "ARGUED: one path between code and a view." },
     modules,
     edges,
     cycles: [],
     rules: {
-      divergence: { examined: 4, total: 2, grandfathered: 1, new: [], fixed: [] },
-      cycle: { examined: 6, total: 0, grandfathered: 0, new: [], fixed: [] },
+      divergence: ledger([
+        finding("src/codeView/index.ts -> src/workspace/editorRegistry.ts", "codeView -> workspace", "held"),
+        finding("src/codeView/notation/noteToMidi.ts -> src/workspace/editorRegistry.ts", "codeView -> workspace", "new"),
+      ], 4),
+      cycle: ledger([], 6),
+      owner: ledger([finding("src/codeView/index.ts -> @strudel/core", "codeView -> engine", "held", { owner: "engine", ruled: false })]),
+      entrance: ledger([finding("src/engine/HapStream.ts -> src/codeView/notation/noteToMidi.ts", "engine -> codeView", "held", { component: "codeView", ruled: false })]),
+      door: ledger([
+        finding("src/engine/HapStream.ts -> door codeView#note-to-midi: noteToMidi", "engine -> codeView", "held", { owner: "codeView" }),
+        finding("src/engine/NormalizedHap.ts -> door codeView#note-to-midi: noteToMidi", "engine -> codeView", "proposed", { owner: "codeView", ruled: false }),
+      ]),
+      reads: { ...ledger([]), examined: 0, notMeasured: "the type checker was not run over the source" },
     },
+    resources: [
+      { id: "@strudel/core", kind: "library", owner: "engine", ruled: "2026-12-03", within: null },
+      { id: "codeView#note-to-midi", kind: "door", owner: "codeView", ruled: null, within: null },
+      { id: "krill-node-fields", kind: "state", owner: "codeView", ruled: null, within: null },
+    ],
+    couldntTell: [],
+    symbolsMs: 12,
     byPair: [],
     unmapped: ["src/loose.ts"],
     absences: [],
@@ -257,5 +292,52 @@ describe("replay paths → files on the map", () => {
     const at = agentAt(t, 1);
     expect(at.last).toBe("src/codeView/index.ts");
     expect(at.trail).toEqual(["src/engine/HapStream.ts", "src/codeView/index.ts"]);
+  });
+});
+
+describe("architecture: every rule's findings, owners and folders (#363)", () => {
+  test("each finding is placed on the file and component it was found in, and the one it reaches", () => {
+    const p = placedFindings(measured());
+    const door = p.find((x) => x.rule === "door")!;
+    expect([door.file, door.from, door.to]).toEqual(["src/engine/HapStream.ts", "engine", "codeView"]);
+    const owner = p.find((x) => x.rule === "owner")!;
+    expect([owner.from, owner.to]).toEqual(["codeView", "engine"]);
+    expect(p.length).toBe(6);
+  });
+
+  test("tallies count by standing, and a rule the guard could not look at says so instead of 0", () => {
+    const t = tallyByRule(measured());
+    const by = Object.fromEntries(t.map((r) => [r.rule, r]));
+    expect(by.divergence.counts).toMatchObject({ held: 1, new: 1, total: 2 });
+    expect(by.door.counts).toMatchObject({ held: 1, proposed: 1, total: 2 });
+    expect(by.reads.notMeasured).toBe("the type checker was not run over the source");
+    expect(by.cycle.notMeasured).toBeNull();
+    // scoped to one component
+    const eng = Object.fromEntries(tallyByRule(measured(), (x) => x.from === "engine").map((r) => [r.rule, r.counts.total]));
+    expect(eng).toMatchObject({ divergence: 0, entrance: 1, door: 2, owner: 0 });
+  });
+
+  test("rule arrows join components for owner, entrance and door findings, never for divergences", () => {
+    const a = ruleArrows(measured());
+    expect(a.map((x) => `${x.from} -> ${x.to}`)).toEqual(["engine -> codeView", "codeView -> engine"]);
+    expect(ruleArrowWords(a[0])).toBe("1 entrance · 2 door");
+    expect(a.some((x) => x.byRule.divergence)).toBe(false);
+  });
+
+  test("a component's ledger rows by kind, and how many are ruled", () => {
+    const o = ownedBy(measured(), "codeView");
+    expect(o.rows.map((r) => r.id)).toEqual(["codeView#note-to-midi", "krill-node-fields"]);
+    expect(o.ruled).toBe(0);
+    expect(ownedBy(measured(), "engine").ruled).toBe(1);
+    expect(ownedBy(measured(), "theme").rows).toEqual([]);
+  });
+
+  test("folders of a component, and a module's repository path", () => {
+    expect(foldersOf(measured(), "codeView")).toEqual([
+      { path: "src/codeView", files: ["src/codeView/index.ts"] },
+      { path: "src/codeView/notation", files: ["src/codeView/notation/noteToMidi.ts"] },
+    ]);
+    expect(repoPathOf(measured(), "src/index.ts")).toBe("packages/editor/src/index.ts");
+    expect(repoPathOf({ ...measured(), packageRel: "" }, "src/index.ts")).toBe("src/index.ts");
   });
 });
