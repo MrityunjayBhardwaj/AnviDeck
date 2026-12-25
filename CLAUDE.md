@@ -63,7 +63,7 @@ Home (`HomeScreen.ts`, #81): one queue, soonest first, where a permission reques
 
 **No Neo4j/graph DB**: investigated 2026-04-01: catalogue data was 41 nodes, 27 edges, 1.6% density, stratified by cognitive function rather than networked. Tables and strata are the right representation.
 
-**Dark theme, monospace**: an engineering instrument (Grafana/Bloomberg), not Notion.
+**Dark, visual first, details on demand** (the owner's direction, 2026-12-25, #377): it should read like a premium design tool. Keep as little text on screen as possible, draw numbers as shapes (badges, rings, bars), and keep everything else behind a click (an inspector, a details button, a popover), never removed. Use Inter for words and monospace only for code, paths and hashes. The Map follows this (#377); the other screens still use the older dense, monospace look until each is restyled.
 
 **Selective DOM updates**: `ui/app.ts` keeps the frame (top bar, rail, timeline, activity strip) across navigations; only the main content swaps (#80).
 
