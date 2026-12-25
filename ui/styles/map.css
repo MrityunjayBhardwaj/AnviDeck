@@ -5,3 +5,36 @@
 .map-word.description .map-pre { font-style: italic; }
 .map-sfind { width: 190px; background: var(--bg-0); color: var(--text-0); border: 1px solid var(--border); border-radius: 6px; padding: 4px 7px; font-size: 12px; }
 .map-sess { max-width: 420px; }
+
+/* Architecture map (#363): every rule's findings, owners, folders and code. */
+.map-svg .map-cedge.rule { stroke: var(--orange); stroke-width: 1.8; stroke-dasharray: 3 3; stroke-opacity: 0.9; }
+.map-svg .map-cedge.rule.dim { stroke-opacity: 0.08; }
+.map-svg .map-elabel.rule { fill: var(--orange); }
+.map-svg .map-bheld { fill: var(--map-warn); font-weight: 600; }
+.map-svg .map-bnew { fill: var(--map-bad); font-weight: 700; }
+.map-svg .map-bowner { fill: var(--cyan); font-weight: 500; }
+.map-svg .map-fdot { fill: var(--map-warn); }
+.map-svg .map-selcell.folder { stroke: var(--cyan); }
+.map-legend i.k-rule { border-top: 2px dashed var(--orange); }
+.map-legend i.k-fdot { width: 7px !important; height: 7px; border-radius: 50%; background: var(--map-warn); }
+.map-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; min-width: 0; }
+.map-crumb { background: none; border: 0; padding: 1px 3px; color: var(--accent, #7c8cf5); font: inherit; cursor: pointer; border-radius: 4px; }
+.map-crumb:hover, .map-crumb:focus-visible { background: var(--bg-2, #1a1a26); }
+.map-crumb.here { color: var(--text-0); cursor: default; font-weight: 600; }
+.map-crumb-sep { color: #8a8aa3; }
+.map-sixrules b { font-weight: 600; }
+.map-rules { border-collapse: collapse; width: 100%; font-size: 12px; margin: 4px 0; }
+.map-rules caption { text-align: left; color: #a0a0b8; padding-bottom: 2px; }
+.map-rules th, .map-rules td { text-align: left; padding: 1px 6px 1px 0; }
+.map-rules th { color: #a0a0b8; font-weight: 500; }
+.map-find { padding: 3px 0; border-top: 1px solid var(--border, #2a2a3d); }
+.map-find.new .mono { color: var(--map-bad); }
+.map-find.held .mono { color: var(--map-warn); }
+.map-folders { display: flex; flex-direction: column; gap: 1px; margin-top: 4px; }
+.map-folder { text-align: left; background: none; border: 1px solid transparent; color: var(--text-0); font: inherit; padding: 2px 4px; border-radius: 4px; cursor: pointer; }
+.map-folder:hover, .map-folder:focus-visible { border-color: var(--border, #2a2a3d); background: var(--bg-2, #1a1a26); }
+.map-owns summary, .map-imports summary { cursor: pointer; color: var(--cyan); }
+.map-imports summary { color: var(--text-1, #a0a0b8); }
+.map-code { margin: 4px 0 0; max-height: 340px; overflow: auto; font: 11.5px/1.45 var(--font-mono); background: var(--bg-0, #0a0a0f); border: 1px solid var(--border, #2a2a3d); border-radius: 6px; padding: 6px 8px; white-space: pre; }
+.map-code .ln { display: inline-block; width: 3.2em; color: #8a8aa3; user-select: none; }
+.map-code-src { margin-top: 6px; font-size: 11.5px; }

@@ -20,6 +20,7 @@ import type {
   EdgeClass,
 } from "../../shared/structure-types";
 import type { ReplayResponse, ReplaySessionsResponse, ReplayStep, StepWords } from "../../shared/replay-types";
+import type { CodeFileResponse } from "../../shared/code-types";
 import {
   CELL_H,
   CELL_W,
@@ -39,11 +40,22 @@ import {
   type Block,
   type MapLayout,
   type StepTouch,
+  RULE_WORDS,
+  folderOfModule,
+  foldersOf,
+  ownedBy,
+  placedFindings,
+  repoPathOf,
+  ruleArrowWords,
+  ruleArrows,
+  tallyByRule,
+  type PlacedFinding,
+  type RuleTally,
 } from "./map-model";
 
 type Zoom = "far" | "blocks" | "files";
 type Tab = "chat" | "changes" | "notes" | "step";
-type Sel = { kind: "block"; id: string } | { kind: "file"; path: string } | null;
+type Sel = { kind: "block"; id: string } | { kind: "folder"; comp: string; path: string } | { kind: "file"; path: string } | null;
 
 interface MapState {
   project: string;
@@ -55,7 +67,7 @@ interface MapState {
   step: number | null; // null = the latest step ("now")
   tab: Tab;
   sel: Sel;
-  toggles: { guard: boolean; agents: boolean; flow: boolean; imports: boolean };
+  toggles: { guard: boolean; owners: boolean; agents: boolean; flow: boolean; imports: boolean };
   // data
   list: StructureListResponse | null;
   listError: string | null;
@@ -79,6 +91,8 @@ interface MapState {
   cam: { x: number; y: number; k: number };
   camFor: string | null;
   playing: ReturnType<typeof setInterval> | null;
+  /** The selected file's text at the measured commit (GET /api/code/:project/file), #363. */
+  code: { key: string; resp: CodeFileResponse | null; error: string | null } | null;
 }
 
 const S: MapState = {
@@ -91,7 +105,7 @@ const S: MapState = {
   step: null,
   tab: "chat",
   sel: null,
-  toggles: { guard: true, agents: true, flow: false, imports: false },
+  toggles: { guard: true, owners: false, agents: true, flow: false, imports: false },
   list: null,
   listError: null,
   live: null,
@@ -113,6 +127,7 @@ const S: MapState = {
   cam: { x: 0, y: 0, k: 1 },
   camFor: null,
   playing: null,
+  code: null,
 };
 
 let root: HTMLElement | null = null;
@@ -165,6 +180,10 @@ const CLASS_WORDS: Record<EdgeClass, string> = {
 
 // ── hash route ───────────────────────────────────────────────────────────
 
+function selWord(sel: NonNullable<Sel>): string {
+  return sel.kind === "block" ? `block:${sel.id}` : sel.kind === "folder" ? `folder:${sel.comp}|${sel.path}` : `file:${sel.path}`;
+}
+
 function readHash() {
   const h = location.hash;
   if (!h.startsWith("#map")) return;
@@ -183,10 +202,14 @@ function readHash() {
   const sel = q.get("sel");
   if (sel?.startsWith("block:")) S.sel = { kind: "block", id: sel.slice(6) };
   else if (sel?.startsWith("file:")) S.sel = { kind: "file", path: sel.slice(5) };
+  else if (sel?.startsWith("folder:") && sel.includes("|")) {
+    const [comp, ...rest] = sel.slice(7).split("|");
+    S.sel = { kind: "folder", comp, path: rest.join("|") };
+  }
   const t = q.get("show");
   if (t !== null) {
     const on = new Set(t.split(","));
-    S.toggles = { guard: on.has("guard"), agents: on.has("agents"), flow: on.has("flow"), imports: on.has("imports") };
+    S.toggles = { guard: on.has("guard"), owners: on.has("owners"), agents: on.has("agents"), flow: on.has("flow"), imports: on.has("imports") };
   }
 }
 
@@ -200,7 +223,7 @@ function writeHash() {
   if (S.to) q.set("to", S.to);
   if (S.step !== null) q.set("step", String(S.step));
   if (S.tab !== "chat") q.set("tab", S.tab);
-  if (S.sel) q.set("sel", S.sel.kind === "block" ? `block:${S.sel.id}` : `file:${S.sel.path}`);
+  if (S.sel) q.set("sel", selWord(S.sel));
   const show = (Object.keys(S.toggles) as (keyof MapState["toggles"])[]).filter((k) => S.toggles[k]).join(",");
   if (show !== "guard,agents") q.set("show", show);
   const next = `#map?${q.toString()}`;
@@ -472,9 +495,31 @@ function dynProjectSVG(L: MapLayout, counts: DynCounts): string {
   const selBlock = S.sel?.kind === "block" ? S.sel.id : null;
   const selFile = S.sel?.kind === "file" ? S.sel.path : null;
 
-  // block titles, always readable
+  // Every rule's findings, placed on the component (and file) they were found in (#363, #372).
+  const findings = m ? placedFindings(m) : [];
+  const heldBy = new Map<string, { held: number; fresh: number }>();
+  const fileHits = new Map<string, number>();
+  for (const p of findings) {
+    if (p.from) {
+      const c = heldBy.get(p.from) ?? { held: 0, fresh: 0 };
+      if (p.finding.standing === "new") c.fresh++;
+      else c.held++;
+      heldBy.set(p.from, c);
+    }
+    fileHits.set(p.file, (fileHits.get(p.file) ?? 0) + 1);
+  }
+
+  // block titles, always readable; with rule breaks on, what the guard holds and refuses here
   for (const b of L.blocks) {
-    s += lbl(b.x + 8, b.y - 6, `${esc(b.id)}<tspan class="map-bcount" dx="8">${b.count}${b.kind === "folder" ? " files" : ""}</tspan>`, `map-btitle${b.kind === "component" ? " mono" : ""}`);
+    const hb = m && S.toggles.guard && b.kind === "component" ? heldBy.get(b.id) : undefined;
+    const badge = hb
+      ? `<tspan class="map-bheld" dx="10">${hb.held} held</tspan>${hb.fresh ? `<tspan class="map-bnew" dx="6">${hb.fresh} new</tspan>` : ""}`
+      : "";
+    // with owners on, how many ledger rows it owns, on the same line (a label inside a block
+    // would not fit the one-file components)
+    const o = m && S.toggles.owners && b.kind === "component" ? ownedBy(m, b.id) : null;
+    const owns = o && o.rows.length ? `<tspan class="map-bowner" dx="10">owns ${o.rows.length}${o.ruled ? ` (${o.ruled} ruled)` : ""}</tspan>` : "";
+    s += lbl(b.x + 8, b.y - 6, `${esc(b.id)}<tspan class="map-bcount" dx="8">${b.count}${b.kind === "folder" ? " files" : ""}</tspan>${badge}${owns}`, `map-btitle${b.kind === "component" ? " mono" : ""}`);
   }
 
   // block-level arrows: the guard's classes per pair, and declared pairs no import uses
@@ -488,7 +533,8 @@ function dynProjectSVG(L: MapLayout, counts: DynCounts): string {
       return { x, y };
     };
     const all = blockEdges(m);
-    const ports = portsFor(L, all);
+    const others = ruleArrows(m).filter((a) => L.byId.has(a.from) && L.byId.has(a.to));
+    const ports = portsFor(L, [...all, ...others]);
     for (const e of all) {
       const A = L.byId.get(e.from);
       const B = L.byId.get(e.to);
@@ -519,6 +565,31 @@ function dynProjectSVG(L: MapLayout, counts: DynCounts): string {
         s += lbl(at.x, at.y, `${fresh} new, refused`, "map-elabel bad");
         counts.blockEdges++;
       }
+    }
+    // The owner, entrance, door and reads rules: a component reaching what another one owns.
+    for (const a of others) {
+      const A = L.byId.get(a.from)!;
+      const B = L.byId.get(a.to)!;
+      const { a: pa, b: pb, bend } = anchor(A, B, ports);
+      const hot = selBlock === a.from || selBlock === a.to;
+      const dim = selBlock && !hot ? " dim" : "";
+      const words = ruleArrowWords(a);
+      s += `<path d="${curve(pa.x, pa.y, pb.x, pb.y, bend - 60)}" class="map-cedge rule${dim}" marker-end="url(#map-m-rule)"><title>${esc(`${a.from} → ${a.to}: ${words}`)}</title></path>`;
+      // Counted in words only for the selected component's arrows; across the whole system they
+      // would cover the titles (each arrow still says its counts on hover).
+      if (hot) {
+        const at = place((pa.x + pb.x) / 2 + (bend - 60) / 2 + 8, (pa.y + pb.y) / 2 + 32);
+        s += lbl(at.x, at.y, esc(words), "map-elabel rule");
+      }
+      counts.blockEdges++;
+    }
+  }
+
+  // up close: a dot on each file the guard found something in
+  if (m && S.toggles.guard && k >= 1.5) {
+    for (const [file, n] of fileHits) {
+      const c = L.cellByPath.get(file);
+      if (c) s += `<circle cx="${(c.x + CELL_W - 7).toFixed(1)}" cy="${(c.y + 2).toFixed(1)}" r="2.6" class="map-fdot"><title>${esc(`${file}: ${plural(n, "finding")} of the guard`)}</title></circle>`;
     }
   }
 
@@ -556,6 +627,14 @@ function dynProjectSVG(L: MapLayout, counts: DynCounts): string {
   if (selFile) {
     const c = L.cellByPath.get(selFile);
     if (c) s += `<rect x="${c.x - 1.5}" y="${c.y - 1.5}" width="${CELL_W - 1}" height="${CELL_H}" rx="3" class="map-selcell"/>`;
+  }
+  if (S.sel?.kind === "folder" && m) {
+    const sel = S.sel;
+    for (const x of m.modules) {
+      if (x.component !== sel.comp || folderOfModule(x.path) !== sel.path) continue;
+      const c = L.cellByPath.get(x.path);
+      if (c) s += `<rect x="${c.x - 1.5}" y="${c.y - 1.5}" width="${CELL_W - 1}" height="${CELL_H}" rx="3" class="map-selcell folder"/>`;
+    }
   }
 
   // agents: the replayed session, over the files it touched up to the step
@@ -746,7 +825,7 @@ function drawScene() {
       stat.innerHTML = "";
       dyn.innerHTML = "";
       staticFor = null;
-      if (S.structLoading) showMsg(`Measuring ${S.project}${S.ref ? ` at ${S.ref}` : ""} with anvi's structure guard (a cold run takes about 2 seconds)…`);
+      if (S.structLoading) showMsg(`Measuring ${S.project}${S.ref ? ` at ${S.ref}` : ""} with anvi's structure guard (a first run takes several seconds: the type checker reads the source for the door and reads rules)…`);
       else if (S.structError) showMsg(`Could not read the map: ${S.structError}`);
       else if (S.struct && S.struct.status !== "measured" && S.struct.status !== "no-design")
         showMsg(`${S.struct.status === "could-not-read" ? "Could not read" : "Not measured"}: ${S.struct.reason}`);
@@ -833,6 +912,13 @@ function drawHead() {
     const c = st.counts;
     el.innerHTML = `<b>${esc(st.project)}</b> · ${mono(st.package.dir.split("/").slice(-2).join("/"))} · ${c.modules} modules · ${c.edges} imports · design ${mono(st.designId)}
       <div class="map-counts">Between components (${c.examinedBetweenComponents} examined): <span>${c.byClass.allowed} allowed</span> · <span class="s-warn">${c.divergence.grandfathered} allowed rule breaks</span> · <span class="${c.divergence.new ? "s-bad" : ""}">${c.divergence.new} new</span> · <span class="${c.divergence.fixed ? "s-ok" : ""}">${c.divergence.fixed} fixed</span> <span class="dim">(baseline holds ${c.baselineKeys.divergence})</span> · cycles: ${c.cycle.total} (${c.cycle.new} new) · inside one component: ${c.byClass.internal} · outside every component: ${c.byClass.unmapped}</div>
+      <div class="map-counts map-sixrules">All six rules: ${tallyByRule(st)
+        .map((t) =>
+          t.notMeasured
+            ? `<span class="s-bad" title="${esc(t.notMeasured)}">${t.rule} not measured</span>`
+            : `<span title="${esc(RULE_WORDS[t.rule])}, ${t.examined} examined">${t.rule} <b class="${t.counts.new ? "s-bad" : t.counts.total ? "s-warn" : ""}">${t.counts.held}</b>${t.counts.new ? ` <b class="s-bad">+${t.counts.new} new</b>` : ""}${t.counts.proposed ? ` <span class="dim">+${t.counts.proposed} proposed</span>` : ""}</span>`
+        )
+        .join(" · ")} · <b>${tallyByRule(st).reduce((n, t) => n + t.counts.held, 0)} held in all</b>${st.couldntTell.length ? ` · <span class="dim" title="${esc(st.couldntTell.join(", "))}">${plural(st.couldntTell.length, "file")} the type checker could not tell about</span>` : ""}</div>
       <div class="map-src">Measured ${mono(st.measuredAt.ref)} at ${mono(short(st.measuredAt.sha))}${st.measuredAt.date ? ` (${esc(st.measuredAt.date)})` : ""} by anvi's structure guard ${mono("sha256:" + short(st.source.guard.sha256, 12))} · ${
         st.timing.cache === "hit" ? "cached answer" : `guard run ${st.timing.guardMs ?? "?"} ms`
       }${st.timing.queuedMs ? `, waited ${st.timing.queuedMs} ms for a free slot` : ""} · ${mono(`GET /api/structure/${st.project}${S.ref ? `?ref=${S.ref}` : ""}`)}</div>`;
@@ -849,6 +935,91 @@ function drawHead() {
     <div class="map-src">${esc(st.reason)}</div>`;
 }
 
+/** system › component › folder › file, each a step back out (#363). */
+function crumbs(): string {
+  const parts: string[] = [`<button type="button" class="map-crumb" data-crumb="system">${esc(S.project)}</button>`];
+  const sel = S.sel;
+  const m = measured();
+  let comp: string | null = null;
+  let folder: string | null = null;
+  if (sel?.kind === "block") comp = sel.id;
+  if (sel?.kind === "folder") [comp, folder] = [sel.comp, sel.path];
+  if (sel?.kind === "file") {
+    comp = m?.modules.find((x) => x.path === sel.path)?.component ?? null;
+    folder = comp ? folderOfModule(sel.path) : null;
+  }
+  if (comp) parts.push(`<button type="button" class="map-crumb mono" data-crumb-block="${esc(comp)}">${esc(comp)}</button>`);
+  if (comp && folder !== null) parts.push(`<button type="button" class="map-crumb mono" data-crumb-folder="${esc(folder)}" data-comp="${esc(comp)}">${esc(folder || "(top)")}/</button>`);
+  if (sel?.kind === "file") parts.push(`<span class="map-crumb here mono">${esc(sel.path.split("/").pop())}</span>`);
+  return `<nav class="map-crumbs" aria-label="Where you are">${parts.join('<span class="map-crumb-sep">›</span>')}</nav>`;
+}
+
+const STANDING_WORDS = { held: "held", new: "new, refused", proposed: "proposed row, reported", "not-judged": "not judged" } as const;
+
+/** Findings by rule: what the guard holds, refuses and only reports, and which rules it could not look at. */
+function tallyTable(t: RuleTally[], scope: string): string {
+  const rows = t
+    .map((r) => {
+      if (r.notMeasured) return `<tr><td class="mono">${r.rule}</td><td colspan="3" class="s-bad">not measured: ${esc(r.notMeasured)}</td></tr>`;
+      const c = r.counts;
+      return `<tr${c.total ? "" : ' class="dim"'}><td class="mono" title="${esc(RULE_WORDS[r.rule])}">${r.rule}</td><td>${c.held}</td><td class="${c.new ? "s-bad" : ""}">${c.new}</td><td>${c.proposed + c["not-judged"]}</td></tr>`;
+    })
+    .join("");
+  return `<table class="map-rules"><caption>${esc(scope)}</caption><thead><tr><th>rule</th><th>held</th><th>new</th><th>other</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+function findingList(list: PlacedFinding[], max = 12): string {
+  if (!list.length) return "";
+  return `<div class="map-insp-list">${list
+    .slice(0, max)
+    .map(
+      (p) =>
+        `<div class="map-find ${p.finding.standing}"><span class="mono">${p.rule}</span> <span class="dim">${esc(STANDING_WORDS[p.finding.standing])}</span><div>${esc(p.finding.detail ?? p.finding.key)}</div></div>`
+    )
+    .join("")}${list.length > max ? `<div class="dim">${list.length - max} more</div>` : ""}</div>`;
+}
+
+function ownersSection(m: StructureMeasured, comp: string): string {
+  const o = ownedBy(m, comp);
+  if (!o.rows.length) return `<div class="dim">Owns no row of the design's ownership ledger.</div>`;
+  return `<details class="map-owns"><summary>Owns ${plural(o.rows.length, "resource")} (${o.ruled} ruled): ${o.byKind.map((k) => `${k.count} ${esc(k.kind)}`).join(", ")}</summary>${o.rows
+    .map((r) => `<div><span class="mono">${esc(r.id)}</span> <span class="dim">${esc(r.kind ?? "")}${r.ruled ? ` · ruled ${esc(r.ruled)}` : " · proposed"}</span></div>`)
+    .join("")}</details>`;
+}
+
+async function loadCode(m: StructureMeasured, path: string) {
+  const repoPath = repoPathOf(m, path);
+  const key = `${S.project}|${repoPath}|${m.measuredAt.sha}`;
+  if (S.code?.key === key) return;
+  S.code = { key, resp: null, error: null };
+  try {
+    const r = await getJSON<CodeFileResponse>(`/api/code/${encodeURIComponent(S.project)}/file?path=${encodeURIComponent(repoPath)}&sha=${encodeURIComponent(m.measuredAt.sha)}`);
+    if (S.code?.key !== key) return;
+    S.code = { key, resp: r, error: null };
+  } catch (e) {
+    if (S.code?.key !== key) return;
+    S.code = { key, resp: null, error: (e as Error).message };
+  }
+  drawInspector();
+}
+
+function codeSection(m: StructureMeasured, path: string): string {
+  const repoPath = repoPathOf(m, path);
+  const key = `${S.project}|${repoPath}|${m.measuredAt.sha}`;
+  if (S.code?.key !== key) {
+    loadCode(m, path);
+    return `<div class="dim">Reading ${mono(repoPath)} at ${mono(short(m.measuredAt.sha))}…</div>`;
+  }
+  const c = S.code;
+  if (c.error) return `<div class="s-bad">Could not read the file: ${esc(c.error)}</div>`;
+  if (!c.resp) return `<div class="dim">Reading ${mono(repoPath)} at ${mono(short(m.measuredAt.sha))}…</div>`;
+  if (c.resp.status !== "ok") return `<div class="s-bad">${esc(c.resp.status)}: ${esc(c.resp.reason)}</div>`;
+  const lines = c.resp.text.split("\n");
+  if (lines.length && lines[lines.length - 1] === "") lines.pop();
+  return `<div class="map-code-src dim">${mono(repoPath)} at ${mono(short(m.measuredAt.sha))}, the commit the guard measured · ${plural(lines.length, "line")} · ${mono("GET /api/code/" + S.project + "/file")}</div>
+    <pre class="map-code" tabindex="0" aria-label="The file's code">${lines.map((l, i) => `<span class="ln">${i + 1}</span>${esc(l)}`).join("\n")}</pre>`;
+}
+
 function drawInspector() {
   const el = root!.querySelector<HTMLElement>(".map-insp")!;
   let h = "";
@@ -862,11 +1033,19 @@ function drawInspector() {
         <div class="dim">${b.count} files below it${b.subfolders?.length ? ` · ${b.subfolders.length} sub-folders` : ""}</div>`;
     } else if (m && b) {
       const r = blockRules(m, b.id);
-      h = `<div class="map-insp-top"><b class="mono">${esc(b.id)}</b>${close}</div>
+      const comp = m.components.find((c) => c.name === b.id);
+      const here = placedFindings(m).filter((p) => p.from === b.id);
+      const folders = foldersOf(m, b.id);
+      h = `<div class="map-insp-top">${crumbs()}${close}</div>
         <div class="dim">${b.count} modules${r.dirs.length ? ` · folders ${r.dirs.map(mono).join(", ")}` : ""}</div>
-        ${r.why ? `<div>${esc(r.why)}</div>` : ""}
+        ${comp?.purpose ? `<div>${esc(comp.purpose)}</div>` : ""}
+        ${r.why ? `<div class="dim">${esc(r.why)}</div>` : ""}
         <div><span class="s-ok">May use:</span> ${r.mayUse.length ? r.mayUse.map(mono).join(", ") : "nothing outside itself"}</div>
         <div><span class="dim">May be used by:</span> ${r.usedBy.length ? r.usedBy.map(mono).join(", ") : "nobody"}</div>
+        <div><span class="dim">Entrance:</span> ${
+          comp?.entrance ? `${comp.entrance.files.map(mono).join(", ")} ${comp.entrance.ruled ? `<span class="dim">ruled ${esc(comp.entrance.ruled)}</span>` : '<span class="dim">proposed, not ruled</span>'}` : "none declared"
+        }</div>
+        ${ownersSection(m, b.id)}
         ${
           r.notes.length
             ? `<div class="map-insp-notes"><div class="dim">What the design says about these pairs:</div>${r.notes
@@ -874,31 +1053,95 @@ function drawInspector() {
                 .join("")}</div>`
             : ""
         }
-        ${
-          r.breaks.length
-            ? `<div class="s-warn">${plural(r.breaks.length, "import breaks", "imports break")} the design here (${r.breaks.filter((e) => e.class === "new").length} new):</div><div class="map-insp-list">${r.breaks
-                .slice(0, 12)
-                .map((e) => `<div class="mono ${e.class === "new" ? "s-bad" : "s-warn"}">${esc(e.from)} → ${esc(e.to)}</div>`)
-                .join("")}${r.breaks.length > 12 ? `<div class="dim">${r.breaks.length - 12} more</div>` : ""}</div>`
-            : ""
-        }
-        <div class="dim">Any other import between components is a rule break; the guard refuses new ones (design ${mono(m.designId)}).</div>`;
+        ${tallyTable(tallyByRule(m, (p) => p.from === b.id), `Found in ${b.id}, by rule`)}
+        ${findingList(here)}
+        <div class="map-folders"><div class="dim">${plural(folders.length, "folder")} (click one to zoom in):</div>${folders
+          .map((f) => {
+            const n = here.filter((p) => folderOfModule(p.file) === f.path).length;
+            return `<button type="button" class="map-folder" data-folder="${esc(f.path)}" data-comp="${esc(b.id)}"><span class="mono">${esc(f.path || "(top)")}/</span> <span class="dim">${plural(f.files.length, "file")}</span>${n ? ` <span class="s-warn">${n}</span>` : ""}</button>`;
+          })
+          .join("")}</div>
+        <div class="dim">Every figure is the guard's, design ${mono(m.designId)}: it holds the breaks the baseline records and refuses new ones.</div>`;
     } else if (b) {
       h = `<div class="map-insp-top"><b>${esc(b.id)}</b>${close}</div><div>${b.count} modules outside every component: the divergence rule does not examine them.</div>`;
     }
+  } else if (S.zoom !== "far" && S.sel?.kind === "folder" && m) {
+    const sel = S.sel;
+    const f = foldersOf(m, sel.comp).find((x) => x.path === sel.path);
+    const inFolder = (p: PlacedFinding) => p.from === sel.comp && folderOfModule(p.file) === sel.path;
+    const here = placedFindings(m).filter(inFolder);
+    h = `<div class="map-insp-top">${crumbs()}${close}</div>
+      <div class="dim">${f ? plural(f.files.length, "file") : "no file of this component is in this folder"} in ${mono(sel.comp)}</div>
+      ${tallyTable(tallyByRule(m, inFolder), `Found in ${sel.path || "(top)"}/, by rule`)}
+      <div class="map-folders">${(f?.files ?? [])
+        .map((file) => {
+          const n = here.filter((p) => p.file === file).length;
+          return `<button type="button" class="map-folder" data-file="${esc(file)}"><span class="mono">${esc(file.split("/").pop())}</span>${n ? ` <span class="s-warn">${n}</span>` : ""}</button>`;
+        })
+        .join("")}</div>`;
   } else if (S.zoom !== "far" && S.sel?.kind === "file" && m) {
     const selPath = S.sel.path;
     const { out, inn } = fileImports(m, selPath);
     const mod = m.modules.find((x) => x.path === selPath);
+    const here = placedFindings(m).filter((p) => p.file === selPath);
     const row = (e: (typeof out)[number], other: string) =>
       `<div class="map-imp ${e.class}"><span class="mono">${esc(other)}</span> <span class="dim">${esc(CLASS_WORDS[e.class])}${e.typeOnly ? ", types only" : ""}</span></div>`;
-    h = `<div class="map-insp-top"><b class="mono">${esc(selPath)}</b>${close}</div>
-      <div class="dim">in ${mono(mod?.component ?? "no component")} · imports ${out.length} · imported by ${inn.length}</div>
-      <div class="map-insp-list"><div class="dim">Imports (white lines):</div>${out.slice(0, 20).map((e) => row(e, e.to)).join("") || '<div class="dim">none</div>'}${out.length > 20 ? `<div class="dim">${out.length - 20} more</div>` : ""}
-      <div class="dim">Imported by (blue lines):</div>${inn.slice(0, 20).map((e) => row(e, e.from)).join("") || '<div class="dim">none</div>'}${inn.length > 20 ? `<div class="dim">${inn.length - 20} more</div>` : ""}</div>`;
+    h = `<div class="map-insp-top">${crumbs()}${close}</div>
+      <div class="dim">${mono(selPath)} · in ${mono(mod?.component ?? "no component")} · imports ${out.length} · imported by ${inn.length}</div>
+      ${here.length ? `<div class="s-warn">The guard found ${plural(here.length, "thing")} in this file:</div>${findingList(here, 30)}` : `<div class="dim">The guard found nothing in this file under the six rules${tallyByRule(m).some((t) => t.notMeasured) ? " it measured" : ""}.</div>`}
+      <details class="map-imports"><summary>Imports ${out.length} · imported by ${inn.length}</summary><div class="map-insp-list"><div class="dim">Imports (white lines):</div>${out.slice(0, 20).map((e) => row(e, e.to)).join("") || '<div class="dim">none</div>'}${out.length > 20 ? `<div class="dim">${out.length - 20} more</div>` : ""}
+      <div class="dim">Imported by (blue lines):</div>${inn.slice(0, 20).map((e) => row(e, e.from)).join("") || '<div class="dim">none</div>'}${inn.length > 20 ? `<div class="dim">${inn.length - 20} more</div>` : ""}</div></details>
+      ${codeSection(m, selPath)}`;
   }
-  el.innerHTML = h;
+  // Rebuilt only when it changed, so an open list and the code's scroll survive a replay step.
+  if (el.dataset.drawn !== "1" || lastInspector !== h) {
+    el.innerHTML = h;
+    el.dataset.drawn = "1";
+    lastInspector = h;
+  }
   el.style.display = h ? "" : "none";
+}
+let lastInspector = "";
+
+/**
+ * Zoom the camera onto a set of files (a folder, or one file) and select it (#363). The level
+ * follows the camera: close enough to read files, the map shows files.
+ */
+function focusOn(sel: NonNullable<Sel>, paths: string[]) {
+  S.sel = sel;
+  const L = S.layout;
+  const cells = paths.map((p) => L?.cellByPath.get(p)).filter((c): c is NonNullable<typeof c> => !!c);
+  if (L && cells.length) {
+    const x0 = Math.min(...cells.map((c) => c.x));
+    const y0 = Math.min(...cells.map((c) => c.y));
+    const x1 = Math.max(...cells.map((c) => c.x + CELL_W));
+    const y1 = Math.max(...cells.map((c) => c.y + CELL_H));
+    fit(x1 - x0, y1 - y0, 60, x0, y0);
+    if (S.cam.k > 3.2) {
+      const { w: vw, h: vh } = svgSize();
+      const cx = (x0 + x1) / 2;
+      const cy = (y0 + y1) / 2;
+      S.cam = { k: 3.2, x: cx - vw / 3.2 / 2, y: cy - vh / 3.2 / 2 };
+    }
+    S.zoom = S.cam.k >= 1.5 ? "files" : "blocks";
+    S.camFor = `${S.structKey}|${S.zoom}`;
+  }
+  draw();
+}
+
+function focusBlock(id: string) {
+  S.sel = { kind: "block", id };
+  const b = S.layout?.byId.get(id);
+  if (b) {
+    fit(b.w, b.h, 40, b.x, b.y);
+    S.zoom = S.cam.k >= 1.5 ? "files" : "blocks";
+    S.camFor = `${S.structKey}|${S.zoom}`;
+  }
+  draw();
+}
+
+function folderPaths(comp: string, path: string): string[] {
+  return measured()?.modules.filter((x) => x.component === comp && folderOfModule(x.path) === path).map((x) => x.path) ?? [];
 }
 
 // ── right panel ──────────────────────────────────────────────────────────
@@ -1377,10 +1620,27 @@ function wire(view: HTMLElement) {
     if ((e.target as Element).closest("[data-now]")) setStep(null);
   });
   view.querySelector(".map-insp")!.addEventListener("click", (e) => {
-    if ((e.target as Element).closest("[data-unsel]")) {
+    const t = e.target as Element;
+    if (t.closest("[data-unsel]")) {
       S.sel = null;
       draw();
+      return;
     }
+    if (t.closest("[data-crumb='system']")) {
+      S.sel = null;
+      S.zoom = "blocks";
+      S.camFor = null;
+      draw();
+      return;
+    }
+    const cb = t.closest<HTMLElement>("[data-crumb-block]");
+    if (cb) return focusBlock(cb.dataset.crumbBlock!);
+    const cf = t.closest<HTMLElement>("[data-crumb-folder]");
+    if (cf) return focusOn({ kind: "folder", comp: cf.dataset.comp!, path: cf.dataset.crumbFolder! }, folderPaths(cf.dataset.comp!, cf.dataset.crumbFolder!));
+    const fo = t.closest<HTMLElement>("[data-folder]");
+    if (fo) return focusOn({ kind: "folder", comp: fo.dataset.comp!, path: fo.dataset.folder! }, folderPaths(fo.dataset.comp!, fo.dataset.folder!));
+    const fi = t.closest<HTMLElement>("[data-file]");
+    if (fi) return focusOn({ kind: "file", path: fi.dataset.file! }, [fi.dataset.file!]);
   });
 
   const tb = view.querySelector<HTMLElement>(".map-timebar")!;
@@ -1453,12 +1713,12 @@ export function MapView(_nav: Nav): HTMLElement {
         <button type="button" data-zoom="far">All projects</button><button type="button" data-zoom="blocks">Blocks</button><button type="button" data-zoom="files">Files</button>
       </div>
       <div class="map-seg map-toggles" role="group" aria-label="Show">
-        <button type="button" data-t="guard">Guardrails</button><button type="button" data-t="agents">Agents</button><button type="button" data-t="flow" title="The order the replayed agent entered blocks. Not the project's own flow: no reader supplies one.">Flow</button><button type="button" data-t="imports">Every import</button>
+        <button type="button" data-t="guard" title="What anvi's guard finds under its six rules: held breaks, new ones it refuses, and the rules it could not look at">Rule breaks</button><button type="button" data-t="owners" title="Which resources of the design's ownership ledger each component owns">Owners</button><button type="button" data-t="agents">Agents</button><button type="button" data-t="flow" title="The order the replayed agent entered blocks. Not the project's own flow: no reader supplies one.">Flow</button><button type="button" data-t="imports">Every import</button>
       </div>
       <select class="map-project map-btn" aria-label="Project"></select>
       <label class="map-reflabel">commit <input class="map-ref mono" type="text" placeholder="origin/main" size="12" aria-label="Commit or branch to measure"></label>
       <button type="button" class="map-btn map-ref-go">Measure</button>
-      <span class="map-hint">Scroll to zoom · drag to move · click a block or a file</span>
+      <span class="map-hint">Scroll to zoom · drag to move · click a block, then a folder, then a file</span>
     </div>
     <div class="map-head"></div>
     <div class="map-body">
@@ -1468,6 +1728,7 @@ export function MapView(_nav: Nav): HTMLElement {
             <marker id="map-m-ok" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#7d869b"/></marker>
             <marker id="map-m-brk" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#facc15"/></marker>
             <marker id="map-m-new" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#f87171"/></marker>
+            <marker id="map-m-rule" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#fb923c"/></marker>
             <marker id="map-m-flow" viewBox="0 0 10 10" refX="9" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#4ade80"/></marker>
           </defs>
           <g class="map-world"><g class="map-static"></g><g class="map-dyn"></g></g>
@@ -1479,6 +1740,8 @@ export function MapView(_nav: Nav): HTMLElement {
           <span><i class="k-brk"></i>allowed rule break (the baseline holds it)</span>
           <span><i class="k-new"></i>new rule break (the guard refuses it)</span>
           <span><i class="k-decl"></i>declared pair, no import uses it</span>
+          <span><i class="k-rule"></i>owner, entrance, door or reads finding: one component reaching what another owns</span>
+          <span><i class="k-fdot"></i>up close: a file the guard found something in</span>
           <span><i class="k-flow"></i>flow: the order the replayed agent entered blocks (the agent's path, not the project's own flow)</span>
           <span><i class="k-shell"></i>file edited through the shell</span>
           <span>solid border = design component (guardrail) · dashed = folder only, nothing blocked</span>
