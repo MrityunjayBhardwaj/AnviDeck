@@ -18,6 +18,8 @@ import {
   ruleArrowWords,
   ruleArrows,
   tallyByRule,
+  ruleBarRows,
+  clearShift,
 } from "../ui/components/map-model";
 import type { StructureMeasured, StructureNoDesign, StructureEdge, EdgeClass, StructureFinding, StructureRuleLedger } from "../shared/structure-types";
 import type { ReplayResponse, ReplayStep } from "../shared/replay-types";
@@ -315,6 +317,30 @@ describe("architecture: every rule's findings, owners and folders (#363)", () =>
     // scoped to one component
     const eng = Object.fromEntries(tallyByRule(measured(), (x) => x.from === "engine").map((r) => [r.rule, r.counts.total]));
     expect(eng).toMatchObject({ divergence: 0, entrance: 1, door: 2, owner: 0 });
+  });
+
+  test("the six-rule bars (#377): a rule the guard could not look at is blind, never an empty bar", () => {
+    const rows = Object.fromEntries(ruleBarRows(tallyByRule(measured())).map((r) => [r.rule, r]));
+    expect(rows.reads.blind).toBe("the type checker was not run over the source");
+    expect(rows.cycle.blind).toBeNull();
+    expect(rows.cycle.n).toBe(0);
+    // scaled to the largest measured bar; held + new, with the new part apart
+    expect(rows.divergence).toMatchObject({ n: 2, held: 1, fresh: 1, pct: 100, newPct: 50 });
+    expect(rows.door).toMatchObject({ n: 1, held: 1, fresh: 0, proposed: 1, pct: 50 });
+  });
+
+  test("a selection under the inspector pans clear of it, and its name stays in view (#375)", () => {
+    const view = { w: 1600, h: 1000 };
+    const over = { top: 64, bottom: 60, right: 372 };
+    // in the free space: no pan
+    expect(clearShift({ x0: 300, y0: 200, x1: 600, y1: 300 }, view, over)).toEqual({ dx: 0, dy: 0 });
+    // under the inspector: moved left just far enough
+    expect(clearShift({ x0: 1305, y0: 586, x1: 1645, y1: 657 }, view, over)).toEqual({ dx: 1645 - (1600 - 372) + 16, dy: 0 });
+    // wider than the free space: the left edge (its name) wins
+    expect(clearShift({ x0: 100, y0: 200, x1: 1500, y1: 300 }, view, over).dx).toBe(100 - 16);
+    // under the header or below the bottom bar
+    expect(clearShift({ x0: 300, y0: 20, x1: 600, y1: 120 }, view, over).dy).toBe(20 - 64 - 16);
+    expect(clearShift({ x0: 300, y0: 900, x1: 600, y1: 980 }, view, over).dy).toBe(980 - 940 + 16);
   });
 
   test("rule arrows join components for owner, entrance and door findings, never for divergences", () => {

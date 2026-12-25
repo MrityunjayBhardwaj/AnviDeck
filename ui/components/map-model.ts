@@ -719,3 +719,48 @@ export function folderTouches(r: ReplayResponse, nd: StructureNoDesign, blockIds
     return t;
   });
 }
+
+/** One bar of the six-rule bars (#377): a rule the guard could not look at is `blind`, never a zero bar. */
+export interface RuleBar {
+  rule: RuleName;
+  blind: string | null;
+  /** held + new */
+  n: number;
+  held: number;
+  fresh: number;
+  proposed: number;
+  /** widths in percent of the largest bar here */
+  pct: number;
+  newPct: number;
+}
+
+export function ruleBarRows(t: RuleTally[]): RuleBar[] {
+  const max = Math.max(1, ...t.filter((r) => !r.notMeasured).map((r) => r.counts.held + r.counts.new));
+  return t.map((r) => {
+    if (r.notMeasured) return { rule: r.rule, blind: r.notMeasured, n: 0, held: 0, fresh: 0, proposed: 0, pct: 0, newPct: 0 };
+    const n = r.counts.held + r.counts.new;
+    return { rule: r.rule, blind: null, n, held: r.counts.held, fresh: r.counts.new, proposed: r.counts.proposed, pct: (n / max) * 100, newPct: (r.counts.new / max) * 100 };
+  });
+}
+
+/**
+ * How far to pan, in screen pixels, so a box on screen clears what floats over the map (#375):
+ * the header on top, the bottom bar, and the inspector on the right. Left and top win when the
+ * box is larger than the free space, so its name stays in view.
+ */
+export function clearShift(
+  box: { x0: number; y0: number; x1: number; y1: number },
+  view: { w: number; h: number },
+  over: { top: number; bottom: number; right: number },
+  margin = 16
+): { dx: number; dy: number } {
+  const right = view.w - over.right;
+  const bottom = view.h - over.bottom;
+  let dx = 0;
+  let dy = 0;
+  if (box.x1 > right - margin) dx = box.x1 - right + margin;
+  if (box.x0 - dx < margin) dx = box.x0 - margin;
+  if (box.y0 < over.top + margin) dy = box.y0 - over.top - margin;
+  else if (box.y1 > bottom - margin) dy = Math.min(box.y1 - bottom + margin, box.y0 - over.top - margin);
+  return { dx, dy };
+}

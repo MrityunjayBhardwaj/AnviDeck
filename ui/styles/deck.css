@@ -2815,7 +2815,6 @@ button:focus-visible {
 .map-view .dim { color: var(--text-2); }
 .map-view .s-warn { color: var(--map-warn); } .map-view .s-bad { color: var(--map-bad); } .map-view .s-ok { color: var(--map-good); }
 .map-bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-.map-bar h2 { font-size: 16px; font-weight: 600; margin-right: 4px; }
 .map-seg { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
 .map-seg button { background: none; border: 0; border-left: 1px solid var(--border); padding: 4px 10px; color: var(--text-1); font: inherit; cursor: pointer; }
 .map-seg button:first-child { border-left: 0; }
@@ -2844,7 +2843,7 @@ button:focus-visible {
 .map-legend summary { cursor: pointer; }
 .map-legend span { display: block; }
 .map-legend i { display: inline-block; width: 18px; height: 0; border-top: 2px solid var(--map-ok); vertical-align: middle; margin-right: 6px; }
-.map-legend i.k-brk { border-top: 2px dashed var(--map-warn); } .map-legend i.k-new { border-top: 2px solid var(--map-bad); }
+.map-legend i.k-brk { border-top: 2px dotted var(--map-warn); } .map-legend i.k-new { border-top: 2px solid var(--map-bad); }
 .map-legend i.k-decl { border-top: 1px dotted var(--text-2); } .map-legend i.k-flow { border-top-color: var(--map-good); }
 .map-legend i.k-shell { height: 9px; border: 1.5px dashed var(--map-warn); }
 .map-rt { color: var(--text-2); }
@@ -2862,8 +2861,6 @@ button:focus-visible {
 .map-svg .map-sublabel { fill: var(--text-1); font: 11px var(--font-mono); }
 .map-svg .map-sublabel.dim { fill: var(--text-2); font-family: system-ui, sans-serif; }
 .map-svg .map-btitle { fill: var(--text-0); font: 600 13px system-ui, sans-serif; }
-.map-svg .map-btitle.mono { font-family: var(--font-mono); }
-.map-svg .map-bcount { fill: var(--text-2); font-weight: 400; font-size: 11px; }
 .map-svg .map-cedge { fill: none; vector-effect: non-scaling-stroke; }
 .map-svg .map-cedge.ok { stroke: var(--map-ok); stroke-opacity: 0.45; }
 .map-svg .map-cedge.brk { stroke: var(--map-warn); stroke-opacity: 0.95; stroke-width: 2.2; stroke-dasharray: 7 4; }
@@ -2872,8 +2869,6 @@ button:focus-visible {
 .map-svg .map-cedge.hot { stroke-opacity: 1; }
 .map-svg .map-cedge.ok.hot { stroke: var(--text-0); }
 .map-svg .map-cedge.dim { stroke-opacity: 0.08; }
-.map-svg .map-elabel { font: 600 12px system-ui, sans-serif; paint-order: stroke; stroke: #0b0b12; stroke-width: 4px; }
-.map-svg .map-elabel.warn { fill: var(--map-warn); } .map-svg .map-elabel.bad { fill: var(--map-bad); }
 .map-svg .map-fedge { fill: none; stroke: #9aa0b8; stroke-opacity: 0.22; stroke-width: 0.8; vector-effect: non-scaling-stroke; }
 .map-svg .map-fedge.out { stroke: #e0e0ec; stroke-opacity: 0.9; stroke-width: 1.2; }
 .map-svg .map-fedge.inn { stroke: #5aa9f5; stroke-opacity: 0.9; stroke-width: 1.2; }
@@ -2898,8 +2893,6 @@ button:focus-visible {
 .map-svg .map-tile:hover .map-tile-box { fill: var(--bg-2); }
 .map-svg .map-tile-name { fill: var(--text-0); font: 600 22px system-ui, sans-serif; }
 .map-svg .map-tile-sub { fill: var(--text-1); font: 16px system-ui, sans-serif; }
-.map-svg .map-tile-agents { fill: var(--text-2); font: 16px system-ui, sans-serif; }
-.map-svg .map-tile-agents.live { fill: var(--map-good); }
 /* right panel */
 .map-panel { min-height: 0; display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: 9px; background: var(--bg-1); overflow: hidden; }
 .map-tabs { display: flex; border-bottom: 1px solid var(--border); flex: none; }
